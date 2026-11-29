@@ -36,6 +36,8 @@ import { AdminConsoleView } from './components/AdminConsoleView';
 import { LightNodeView } from './components/LightNodeView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { useFirebase } from './contexts/FirebaseContext';
+import { recordCloudTransaction, upsertCloudWallet } from './utils/firestoreSync';
 import { formatNeb, truncateHex } from './utils/format';
 import {
   generateBrowserEd25519Wallet,
@@ -86,6 +88,8 @@ export default function App() {
 
   const [faucetBusy, setFaucetBusy] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const { user, authBusy, authError, cloudWallets, signInWithGoogle, signOutUser } = useFirebase();
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -183,6 +187,20 @@ export default function App() {
     [myWallets, activeAddress]
   );
 
+  const mergedDirectoryWallets = useMemo(() => {
+    const map = new Map<string, WalletAccount>();
+    for (const w of directoryWallets) {
+      map.set(w.address.toLowerCase(), w);
+    }
+    for (const cw of cloudWallets) {
+      const key = cw.address.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, cw);
+      }
+    }
+    return Array.from(map.values());
+  }, [directoryWallets, cloudWallets]);
+
   const activeBalanceMist = useMemo(() => {
     if (!activeWallet) return 0;
     return objects
@@ -226,6 +244,15 @@ export default function App() {
       throw new Error(data.error || 'Failed to register device wallet');
     }
     const acct = data as WalletAccount;
+    if (user && user.emailVerified) {
+      void upsertCloudWallet({
+        ownerUid: user.uid,
+        address: acct.address,
+        label: acct.label,
+        publicKeyHex: acct.publicKeyHex,
+        isPublic: true,
+      }).catch((err) => showToast(err instanceof Error ? err.message : 'Cloud wallet sync failed'));
+    }
     setStoredActiveAddress(acct.address);
     await loadWallets();
     setActiveAddress(acct.address);
@@ -249,6 +276,15 @@ export default function App() {
       throw new Error(data.error || 'Failed to register imported wallet');
     }
     const acct = data as WalletAccount;
+    if (user && user.emailVerified) {
+      void upsertCloudWallet({
+        ownerUid: user.uid,
+        address: acct.address,
+        label: acct.label,
+        publicKeyHex: acct.publicKeyHex,
+        isPublic: true,
+      }).catch((err) => showToast(err instanceof Error ? err.message : 'Cloud wallet sync failed'));
+    }
     setStoredActiveAddress(acct.address);
     await loadWallets();
     setActiveAddress(acct.address);
@@ -290,7 +326,18 @@ export default function App() {
     }
   };
 
-  const handleTxExecuted = async (_tx: NebulaTransaction) => {
+  const handleTxExecuted = async (tx: NebulaTransaction) => {
+    if (user && user.emailVerified && /^0x[0-9a-f]{64}$/i.test(tx.sender)) {
+      void recordCloudTransaction({
+        ownerUid: user.uid,
+        digest: tx.digest,
+        network: tx.network,
+        sender: tx.sender,
+        kind: tx.kind,
+        status: tx.status,
+        checkpoint: tx.checkpoint,
+      }).catch(() => undefined);
+    }
     await loadNetworkData(network);
   };
 
@@ -388,8 +435,8 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Active Signer Footer Card */}
-        <div className="p-4 border-t border-slate-200 dark:border-slate-800">
+        {/* Active Signer & Firebase Account Footer Card */}
+        <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
           {activeWallet ? (
             <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 space-y-2">
               <div className="flex items-start justify-between gap-2">
@@ -442,6 +489,44 @@ export default function App() {
               </button>
             </div>
           )}
+
+          {/* Firebase Google Sync Session */}
+          <div className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60">
+            {user ? (
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-slate-800 dark:text-slate-200 truncate">
+                    {user.displayName || user.email}
+                  </div>
+                  <div className="text-[10px] text-emerald-600 dark:text-emerald-400">
+                    Firebase Cloud Synced
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={signOutUser}
+                  className="text-[11px] font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Sign Out
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={signInWithGoogle}
+                className="w-full text-left text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline cursor-pointer disabled:opacity-50"
+              >
+                {authBusy ? 'Signing in...' : 'Sign in with Google (Cloud Sync)'}
+              </button>
+            )}
+            {authError && (
+              <div className="text-[10px] text-red-600 dark:text-red-400 mt-1 truncate">
+                {authError}
+              </div>
+            )}
+          </div>
         </div>
       </aside>
 
@@ -607,7 +692,7 @@ export default function App() {
             <PtbBuilderView
               network={network}
               activeWallet={activeWallet}
-              wallets={directoryWallets}
+              wallets={mergedDirectoryWallets}
               objects={objects}
               onTxExecuted={handleTxExecuted}
               onInspect={setInspectorTarget}
@@ -619,7 +704,7 @@ export default function App() {
             <WalletFaucetView
               network={network}
               myWallets={myWallets}
-              directoryWallets={directoryWallets}
+              directoryWallets={mergedDirectoryWallets}
               activeWallet={activeWallet}
               objects={objects}
               onSwitchWallet={handleSwitchWallet}

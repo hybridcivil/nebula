@@ -1,0 +1,30 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "headers": [
+    {
+      "source": "/sw.js",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" },
+        { "key": "Service-Worker-Allowed", "value": "/" }
+      ]
+    },
+    {
+      "source": "/manifest.webmanifest",
+      "headers": [
+        { "key": "Content-Type", "value": "application/manifest+json; charset=utf-8" },
+        { "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" }
+      ]
+    }
+  ],
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index" },
+    { "source": "/rpc", "destination": "/api/index" },
+    { "source": "/rpc/(.*)", "destination": "/api/index" },
+    {
+      "source": "/((?!api/|rpc/|assets/|sw\\.js|manifest\\.webmanifest|workbox-|icon\\.svg|pwa-|apple-touch-icon\\.png).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

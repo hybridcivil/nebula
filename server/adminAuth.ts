@@ -8,7 +8,7 @@ interface AdminCredentialStore {
 }
 
 const SESSION_SECRET = process.env.ADMIN_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
-const ACTIVE_TOKENS = new Map<string, number>();
+const REVOKED_TOKENS = new Set<string>();
 let claimedCredential: AdminCredentialStore | null = ledgerDb.loadAdminCredential();
 let claimingLocked = false;
 
@@ -101,7 +101,7 @@ export function loginAdmin(passcode: string): string {
 }
 
 export function revokeAdminToken(token: string) {
-  ACTIVE_TOKENS.delete(token);
+  REVOKED_TOKENS.add(token);
 }
 
 function issueAdminToken(): string {
@@ -109,9 +109,7 @@ function issueAdminToken(): string {
   const exp = Date.now() + 1000 * 60 * 60 * 8; // 8-hour session
   const payload = `${rawId}.${exp}`;
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
-  const token = `${payload}.${sig}`;
-  ACTIVE_TOKENS.set(token, exp);
-  return token;
+  return `${payload}.${sig}`;
 }
 
 export function extractBearerToken(req: Request): string | undefined {
@@ -121,17 +119,20 @@ export function extractBearerToken(req: Request): string | undefined {
 }
 
 export function isValidAdminToken(token: string): boolean {
-  const exp = ACTIVE_TOKENS.get(token);
-  if (!exp) return false;
-  if (Date.now() > exp) {
-    ACTIVE_TOKENS.delete(token);
-    return false;
-  }
+  if (REVOKED_TOKENS.has(token)) return false;
   const parts = token.split('.');
   if (parts.length !== 3) return false;
-  const payload = `${parts[0]}.${parts[1]}`;
+  const [rawId, expStr, sigHex] = parts;
+  if (!/^[0-9a-f]{48}$/.test(rawId) || !/^\d+$/.test(expStr) || !/^[0-9a-f]{64}$/.test(sigHex)) {
+    return false;
+  }
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || Date.now() > exp) {
+    return false;
+  }
+  const payload = `${rawId}.${expStr}`;
   const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
-  return timingSafeMatchHex(parts[2], expectedSig);
+  return timingSafeMatchHex(sigHex, expectedSig);
 }
 
 export function requireAdminAuth(req: Request, res: Response, next: NextFunction) {

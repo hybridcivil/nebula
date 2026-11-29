@@ -19,6 +19,8 @@ import type {
   WalletAccount,
 } from '../shared/nebulaTypes';
 import type { InspectorTarget } from './EntityInspector';
+import { useFirebase } from '../contexts/FirebaseContext';
+import { upsertCloudWallet } from '../utils/firestoreSync';
 import { formatNeb, shortTypeName, truncateHex } from '../utils/format';
 import { executeSignedPtb, exportBrowserSecretKeyHex } from '../utils/webCryptoWallet';
 
@@ -74,6 +76,25 @@ export function WalletFaucetView({
   const [sending, setSending] = useState(false);
   const [sendErr, setSendErr] = useState<string | null>(null);
   const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
+
+  const { user, authBusy, cloudTxs, signInWithGoogle } = useFirebase();
+  const [syncingCloud, setSyncingCloud] = useState(false);
+
+  const handleSyncActiveToCloud = async () => {
+    if (!user || !user.emailVerified || !activeWallet) return;
+    setSyncingCloud(true);
+    try {
+      await upsertCloudWallet({
+        ownerUid: user.uid,
+        address: activeWallet.address,
+        label: activeWallet.label,
+        publicKeyHex: activeWallet.publicKeyHex,
+        isPublic: true,
+      });
+    } finally {
+      setSyncingCloud(false);
+    }
+  };
 
   const activeObjects = useMemo(() => {
     if (!activeWallet) return [];
@@ -467,6 +488,25 @@ export function WalletFaucetView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {user && user.emailVerified ? (
+                    <button
+                      type="button"
+                      disabled={syncingCloud}
+                      onClick={handleSyncActiveToCloud}
+                      className="px-3 py-1.5 text-xs font-medium border border-emerald-200 dark:border-emerald-900/50 text-emerald-700 dark:text-emerald-300 rounded-lg hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                    >
+                      {syncingCloud ? 'Syncing...' : 'Sync Address to Cloud'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={authBusy}
+                      onClick={signInWithGoogle}
+                      className="px-3 py-1.5 text-xs font-medium border border-sky-200 dark:border-sky-900/50 text-sky-700 dark:text-sky-300 rounded-lg hover:bg-sky-50 dark:hover:bg-sky-950/30 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                    >
+                      {authBusy ? 'Signing in...' : 'Google Cloud Sync'}
+                    </button>
+                  )}
                   {activeSecretHex && (
                     <button
                       type="button"
@@ -624,6 +664,53 @@ export function WalletFaucetView({
               {activeObjects.length === 0 && (
                 <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
                   No owned objects on {network} for this account yet.
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Firebase Cloud Synced Activity */}
+        {user && user.emailVerified && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Cloud Synced Activity ({cloudTxs.length})
+              </h3>
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                Firestore cross-device receipts
+              </span>
+            </div>
+            <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              {cloudTxs.slice(0, 8).map((tx) => (
+                <button
+                  key={tx.digest}
+                  type="button"
+                  onClick={() => onInspect({ kind: 'transaction', id: tx.digest })}
+                  className="w-full flex items-center justify-between px-5 py-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
+                >
+                  <div className="min-w-0 pr-4">
+                    <div className="text-xs font-mono font-medium text-sky-600 dark:text-sky-400 truncate">
+                      {truncateHex(tx.digest, 12, 8)}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 capitalize">
+                      {tx.network} · {tx.kind} · Checkpoint #{tx.checkpoint.toLocaleString()}
+                    </div>
+                  </div>
+                  <span
+                    className={`text-xs font-medium shrink-0 ${
+                      tx.status === 'success'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-red-600 dark:text-red-400'
+                    }`}
+                  >
+                    {tx.status}
+                  </span>
+                </button>
+              ))}
+              {cloudTxs.length === 0 && (
+                <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Signed transactions executed while signed in with Google will appear here across all devices.
                 </div>
               )}
             </div>

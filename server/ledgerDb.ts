@@ -39,10 +39,21 @@ export interface AdminCredentialRow {
   hashHex: string;
 }
 
+function resolveDefaultDbPath(): string {
+  const custom = process.env.NEBULA_DB_PATH?.trim();
+  if (custom) {
+    return path.resolve(custom);
+  }
+  if (process.env.VERCEL === '1' || process.env.VERCEL_ENV) {
+    return path.join('/tmp', 'nebula.sqlite');
+  }
+  return path.resolve(process.cwd(), 'data', 'nebula.sqlite');
+}
+
 export class LedgerDatabase {
   private db: DatabaseSync;
 
-  constructor(dbPath = path.resolve(process.cwd(), 'data', 'nebula.sqlite')) {
+  constructor(dbPath = resolveDefaultDbPath()) {
     const dir = path.dirname(dbPath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });

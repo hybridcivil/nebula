@@ -219,6 +219,7 @@ export class NebulaEngine {
   private networks: Map<NetworkId, NetworkState> = new Map();
   private wallets: Map<string, StoredKeypair> = new Map();
   private activeWalletAddress: string = '';
+  private lastHeartbeatMs: number = Date.now();
 
   constructor() {
     this.bootstrapWallets();
@@ -948,8 +949,15 @@ export class NebulaEngine {
     }
   }
 
+  public ensureFreshHeartbeat() {
+    if (Date.now() - this.lastHeartbeatMs >= 4500) {
+      this.advanceHeartbeat();
+    }
+  }
+
   public advanceHeartbeat() {
     const now = Date.now();
+    this.lastHeartbeatMs = now;
     for (const state of this.networks.values()) {
       state.dagRound += 1;
       state.checkpointHeight += 1;

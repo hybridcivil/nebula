@@ -1,0 +1,333 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerifiedUser() &&
+        request.auth.token.email == 'engrkalilinux@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() ||
+        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidHexAddress(val) {
+      return val is string &&
+        val.size() == 66 &&
+        val.matches('^0x[0-9a-f]{64}$');
+    }
+
+    // Validation Blueprints (synchronized with firebase-blueprint.json)
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == request.auth.uid &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == request.auth.uid &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 160 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRegisteredWallet(data) {
+      return data.keys().hasAll(['ownerUid', 'address', 'label', 'publicKeyHex', 'isPublic', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'address', 'label', 'publicKeyHex', 'isPublic', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerUid) &&
+        isValidHexAddress(data.address) &&
+        data.label is string &&
+        data.label.size() >= 1 &&
+        data.label.size() <= 48 &&
+        isValidHexAddress(data.publicKeyHex) &&
+        data.isPublic is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPeerAttestation(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'peerId',
+          'label',
+          'publicKeyHex',
+          'deviceType',
+          'network',
+          'verifiedCheckpoint',
+          'verifiedDigest',
+          'verifiedQuorumBps',
+          'isPublic',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid',
+          'peerId',
+          'label',
+          'publicKeyHex',
+          'deviceType',
+          'network',
+          'verifiedCheckpoint',
+          'verifiedDigest',
+          'verifiedQuorumBps',
+          'isPublic',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerUid) &&
+        data.peerId is string &&
+        data.peerId.size() >= 10 &&
+        data.peerId.size() <= 32 &&
+        data.peerId.matches('^peer_[0-9a-f]{16}$') &&
+        data.label is string &&
+        data.label.size() >= 1 &&
+        data.label.size() <= 32 &&
+        isValidHexAddress(data.publicKeyHex) &&
+        data.deviceType in ['mobile', 'desktop'] &&
+        data.network in ['mainnet', 'testnet', 'devnet'] &&
+        data.verifiedCheckpoint is int &&
+        data.verifiedCheckpoint >= 0 &&
+        data.verifiedDigest is string &&
+        data.verifiedDigest.size() >= 8 &&
+        data.verifiedDigest.size() <= 64 &&
+        data.verifiedQuorumBps is int &&
+        data.verifiedQuorumBps >= 0 &&
+        data.verifiedQuorumBps <= 10000 &&
+        data.isPublic is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTxRecord(data) {
+      return data.keys().hasAll(['ownerUid', 'digest', 'network', 'sender', 'kind', 'status', 'checkpoint', 'createdAt']) &&
+        data.keys().hasOnly(['ownerUid', 'digest', 'network', 'sender', 'kind', 'status', 'checkpoint', 'createdAt']) &&
+        isValidId(data.ownerUid) &&
+        data.digest is string &&
+        data.digest.size() >= 16 &&
+        data.digest.size() <= 64 &&
+        data.digest.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.network in ['mainnet', 'testnet', 'devnet'] &&
+        isValidHexAddress(data.sender) &&
+        data.kind is string &&
+        data.kind.size() >= 1 &&
+        data.kind.size() <= 32 &&
+        data.status in ['success', 'failure'] &&
+        data.checkpoint is int &&
+        data.checkpoint >= 0 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAdminRole(data) {
+      return data.keys().hasAll(['uid', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'grantedBy', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.grantedBy is string &&
+        data.grantedBy.size() >= 1 &&
+        data.grantedBy.size() <= 128 &&
+        data.createdAt is timestamp;
+    }
+
+    // Users & Isolated Private PII
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrapAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        (isOwner(userId) || isAdmin()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isVerifiedUser() && (resource.data.uid == request.auth.uid || isBootstrapAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          docId == 'info' &&
+          userId == request.auth.uid &&
+          isValidUserPrivateInfo(incoming()) &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          docId == 'info' &&
+          isValidUserPrivateInfo(incoming()) &&
+          (isOwner(userId) || isAdmin()) &&
+          incoming().uid == existing().uid &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+        allow delete: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // Non-custodial public wallet directory
+    match /wallets/{walletId} {
+      allow get: if isVerifiedUser() && isValidId(walletId) && (
+        existing().ownerUid == request.auth.uid ||
+        existing().isPublic == true ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.isPublic == true ||
+        isBootstrapAdmin()
+      );
+      allow create: if isVerifiedUser() &&
+        isValidId(walletId) &&
+        isValidRegisteredWallet(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().address == walletId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(walletId) &&
+        isValidRegisteredWallet(incoming()) &&
+        (isAdmin() || (
+          existing().ownerUid == request.auth.uid &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().address == existing().address &&
+          incoming().publicKeyHex == existing().publicKeyHex &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['label', 'isPublic', 'updatedAt'])
+        ));
+      allow delete: if isVerifiedUser() && isValidId(walletId) && (
+        existing().ownerUid == request.auth.uid || isAdmin()
+      );
+    }
+
+    // Mobile & Desktop Light Node Attestations
+    match /peers/{peerId} {
+      allow get: if isVerifiedUser() && isValidId(peerId) && (
+        existing().ownerUid == request.auth.uid ||
+        existing().isPublic == true ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.isPublic == true ||
+        isBootstrapAdmin()
+      );
+      allow create: if isVerifiedUser() &&
+        isValidId(peerId) &&
+        isValidPeerAttestation(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().peerId == peerId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(peerId) &&
+        isValidPeerAttestation(incoming()) &&
+        (isAdmin() || (
+          existing().ownerUid == request.auth.uid &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().peerId == existing().peerId &&
+          incoming().publicKeyHex == existing().publicKeyHex &&
+          incoming().deviceType == existing().deviceType &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'label',
+            'network',
+            'verifiedCheckpoint',
+            'verifiedDigest',
+            'verifiedQuorumBps',
+            'isPublic',
+            'updatedAt'
+          ])
+        ));
+      allow delete: if isVerifiedUser() && isValidId(peerId) && (
+        existing().ownerUid == request.auth.uid || isAdmin()
+      );
+    }
+
+    // Immutable Transaction Activity Receipts
+    match /transactions/{txId} {
+      allow get: if isVerifiedUser() && isValidId(txId) && (
+        existing().ownerUid == request.auth.uid || isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerUid == request.auth.uid || isBootstrapAdmin()
+      );
+      allow create: if isVerifiedUser() &&
+        isValidId(txId) &&
+        isValidTxRecord(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(txId) && (
+        existing().ownerUid == request.auth.uid || isAdmin()
+      );
+    }
+
+    // Trusted Admin Assignments
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrapAdmin();
+      allow create: if isAdmin() &&
+        isValidId(userId) &&
+        isValidAdminRole(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+  }
+}

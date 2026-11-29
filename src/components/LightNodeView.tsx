@@ -18,6 +18,8 @@ import type {
   WalletAccount,
 } from '../shared/nebulaTypes';
 import type { InspectorTarget } from './EntityInspector';
+import { useFirebase } from '../contexts/FirebaseContext';
+import { subscribePublicPeers, upsertCloudPeer } from '../utils/firestoreSync';
 import {
   type CheckpointVerificationResult,
   type PeerIdentity,
@@ -63,7 +65,8 @@ export function LightNodeView({
 
   const [bundle, setBundle] = useState<LightSyncResponse | null>(null);
   const [verifications, setVerifications] = useState<CheckpointVerificationResult[]>([]);
-  const [peers, setPeers] = useState<LightPeerNode[]>([]);
+  const [nodePeers, setNodePeers] = useState<LightPeerNode[]>([]);
+  const [cloudPeers, setCloudPeers] = useState<LightPeerNode[]>([]);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [shareMsg, setShareMsg] = useState<string | null>(null);
 
@@ -71,6 +74,8 @@ export function LightNodeView({
   const [sendAmount, setSendAmount] = useState('1.5');
   const [sendBusy, setSendBusy] = useState(false);
   const [sendStatus, setSendStatus] = useState<string | null>(null);
+
+  const { user, authReady } = useFirebase();
 
   useEffect(() => {
     getOrCreatePeerIdentity().then((id) => {
@@ -133,12 +138,27 @@ export function LightNodeView({
           });
           if (hbRes.ok) {
             const hbData = (await hbRes.json()) as { peers: LightPeerNode[] };
-            setPeers(hbData.peers);
+            setNodePeers(hbData.peers);
           } else {
-            setPeers(data.peers);
+            setNodePeers(data.peers);
+          }
+
+          if (authReady && user && user.emailVerified) {
+            void upsertCloudPeer({
+              ownerUid: user.uid,
+              peerId: activeId.peerId,
+              label: activeId.label,
+              publicKeyHex: activeId.publicKeyHex,
+              deviceType: activeId.deviceType,
+              network,
+              verifiedCheckpoint: latestCp.sequenceNumber,
+              verifiedDigest: latestCp.digest,
+              verifiedQuorumBps: latestVer.verifiedBps,
+              isPublic: true,
+            }).catch(() => undefined);
           }
         } else {
-          setPeers(data.peers);
+          setNodePeers(data.peers);
         }
       } catch (err) {
         setSyncError(err instanceof Error ? err.message : 'Light sync failed.');
@@ -146,8 +166,16 @@ export function LightNodeView({
         setSyncing(false);
       }
     },
-    [network]
+    [network, authReady, user]
   );
+
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified) {
+      setCloudPeers([]);
+      return;
+    }
+    return subscribePublicPeers(network, (items) => setCloudPeers(items));
+  }, [authReady, user, network]);
 
   useEffect(() => {
     if (!identity) return;
@@ -236,6 +264,20 @@ export function LightNodeView({
       setSendBusy(false);
     }
   };
+
+  const peers = (() => {
+    const map = new Map<string, LightPeerNode>();
+    for (const p of nodePeers) {
+      map.set(p.peerId, p);
+    }
+    for (const cp of cloudPeers) {
+      const existing = map.get(cp.peerId);
+      if (!existing || cp.lastSeenAt > existing.lastSeenAt) {
+        map.set(cp.peerId, cp);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+  })();
 
   const latestVer = verifications[0] || null;
   const now = Date.now();

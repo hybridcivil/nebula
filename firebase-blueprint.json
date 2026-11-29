@@ -1,0 +1,303 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public-safe user profile record for a Google-authenticated Nebula participant.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "User display name."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Owner-isolated private PII record storing verified email.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Owner email address."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "RegisteredWallet": {
+      "title": "RegisteredWallet",
+      "description": "Non-custodial Ed25519 public key and address metadata synced across devices.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the wallet owner."
+        },
+        "address": {
+          "type": "string",
+          "minLength": 66,
+          "maxLength": 66,
+          "pattern": "^0x[0-9a-f]{64}$",
+          "description": "Nebula 32-byte 0x hex wallet address."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "description": "User-assigned wallet label."
+        },
+        "publicKeyHex": {
+          "type": "string",
+          "minLength": 66,
+          "maxLength": 66,
+          "pattern": "^0x[0-9a-f]{64}$",
+          "description": "Ed25519 32-byte public key hex."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether this public address is visible in the shared friend directory."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["ownerUid", "address", "label", "publicKeyHex", "isPublic", "createdAt", "updatedAt"]
+    },
+    "LightPeerAttestation": {
+      "title": "LightPeerAttestation",
+      "description": "Signed Ed25519 mobile/desktop light node verification checkpoint attestation.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the peer device owner."
+        },
+        "peerId": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 32,
+          "pattern": "^peer_[0-9a-f]{16}$",
+          "description": "Deterministic peer identifier derived from public key."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Human-readable device label."
+        },
+        "publicKeyHex": {
+          "type": "string",
+          "minLength": 66,
+          "maxLength": 66,
+          "pattern": "^0x[0-9a-f]{64}$",
+          "description": "Device Ed25519 public key hex."
+        },
+        "deviceType": {
+          "type": "string",
+          "enum": ["mobile", "desktop"],
+          "description": "Device form factor."
+        },
+        "network": {
+          "type": "string",
+          "enum": ["mainnet", "testnet", "devnet"],
+          "description": "Nebula network verified by the peer."
+        },
+        "verifiedCheckpoint": {
+          "type": "integer",
+          "description": "Highest locally verified checkpoint sequence number."
+        },
+        "verifiedDigest": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "description": "Digest of the verified checkpoint."
+        },
+        "verifiedQuorumBps": {
+          "type": "integer",
+          "description": "Verified validator voting power in basis points."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether peer attestation is shared with network participants."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-seen attestation timestamp."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "peerId",
+        "label",
+        "publicKeyHex",
+        "deviceType",
+        "network",
+        "verifiedCheckpoint",
+        "verifiedDigest",
+        "verifiedQuorumBps",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TxActivityRecord": {
+      "title": "TxActivityRecord",
+      "description": "Immutable cross-device transaction receipt record owned by a signed-in user.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user who initiated the transaction."
+        },
+        "digest": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Nebula transaction digest."
+        },
+        "network": {
+          "type": "string",
+          "enum": ["mainnet", "testnet", "devnet"],
+          "description": "Target network identifier."
+        },
+        "sender": {
+          "type": "string",
+          "minLength": 66,
+          "maxLength": 66,
+          "pattern": "^0x[0-9a-f]{64}$",
+          "description": "Sender 0x address."
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Transaction kind label."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["success", "failure"],
+          "description": "Execution outcome."
+        },
+        "checkpoint": {
+          "type": "integer",
+          "description": "Finalized checkpoint number."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["ownerUid", "digest", "network", "sender", "kind", "status", "checkpoint", "createdAt"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Trusted protocol administrator assignment document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID granted admin role."
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "UID or email of granting admin."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server assignment timestamp."
+        }
+      },
+      "required": ["uid", "grantedBy", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile document keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated private PII document for user email."
+    },
+    "/wallets/{walletId}": {
+      "schema": { "$ref": "#/entities/RegisteredWallet" },
+      "description": "Non-custodial public wallet registry keyed by normalized 0x address."
+    },
+    "/peers/{peerId}": {
+      "schema": { "$ref": "#/entities/LightPeerAttestation" },
+      "description": "Verified Light Node peer attestations keyed by peerId."
+    },
+    "/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/TxActivityRecord" },
+      "description": "Immutable transaction activity receipts owned by a signed-in user."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Trusted administrator role documents."
+    }
+  }
+}
