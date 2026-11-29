@@ -1,0 +1,6 @@
+{
+  "name": "Nebula Network",
+  "description": "Object-centric Layer 1 Move blockchain with Mainnet, Testnet, and Devnet networks, live Explorer, Move Smart Contract Studio, PTB Builder, and Wallet.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
