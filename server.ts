@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { NetworkId, PtbCommand } from './src/shared/nebulaTypes.ts';
@@ -41,7 +42,7 @@ async function startServer() {
     res.json(nebulaEngine.getWallets());
   });
 
-  app.post('/api/wallets', (req, res) => {
+  app.post('/api/wallets', requireAdminAuth, (req, res) => {
     try {
       const label = typeof req.body?.label === 'string' ? req.body.label : '';
       const account = nebulaEngine.createWallet(label);
@@ -51,7 +52,18 @@ async function startServer() {
     }
   });
 
-  app.post('/api/wallets/active', (req, res) => {
+  app.post('/api/wallets/register-browser', (req, res) => {
+    try {
+      const label = typeof req.body?.label === 'string' ? req.body.label : '';
+      const publicKeyHex = typeof req.body?.publicKeyHex === 'string' ? req.body.publicKeyHex : '';
+      const account = nebulaEngine.registerBrowserWallet(label, publicKeyHex);
+      res.status(201).json(account);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to register browser wallet.' });
+    }
+  });
+
+  app.post('/api/wallets/active', requireAdminAuth, (req, res) => {
     try {
       const address = typeof req.body?.address === 'string' ? req.body.address : '';
       const account = nebulaEngine.setActiveWallet(address);
@@ -141,6 +153,34 @@ async function startServer() {
     res.json(detail);
   });
 
+  app.get('/api/:network/light-sync', (req, res) => {
+    const network = parseNetwork(req.params.network);
+    if (!network) return res.status(400).json({ error: 'Invalid network identifier.' });
+    res.json(nebulaEngine.getLightSyncBundle(network));
+  });
+
+  app.post('/api/:network/peers/heartbeat', (req, res) => {
+    const network = parseNetwork(req.params.network);
+    if (!network) return res.status(400).json({ error: 'Invalid network identifier.' });
+    try {
+      const peers = nebulaEngine.registerPeerHeartbeat(network, {
+        peerId: typeof req.body?.peerId === 'string' ? req.body.peerId : '',
+        label: typeof req.body?.label === 'string' ? req.body.label : '',
+        publicKeyHex: typeof req.body?.publicKeyHex === 'string' ? req.body.publicKeyHex : '',
+        deviceType: req.body?.deviceType === 'mobile' ? 'mobile' : 'desktop',
+        verifiedCheckpoint: Number(req.body?.verifiedCheckpoint || 0),
+        verifiedDigest: typeof req.body?.verifiedDigest === 'string' ? req.body.verifiedDigest : '',
+        verifiedQuorumBps: Number(req.body?.verifiedQuorumBps || 0),
+        timestamp: Number(req.body?.timestamp || 0),
+        signatureHex: typeof req.body?.signatureHex === 'string' ? req.body.signatureHex : '',
+      });
+      res.json({ peers });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Peer attestation failed.';
+      res.status(msg.includes('signature') ? 401 : 400).json({ error: msg });
+    }
+  });
+
   app.post('/api/:network/faucet', (req, res) => {
     const network = parseNetwork(req.params.network);
     if (!network) return res.status(400).json({ error: 'Invalid network identifier.' });
@@ -161,15 +201,105 @@ async function startServer() {
       const sender = typeof req.body?.sender === 'string' ? req.body.sender.trim() : '';
       const commands = Array.isArray(req.body?.commands) ? (req.body.commands as PtbCommand[]) : [];
       const gasBudget = Number(req.body?.gasBudget) || 50_000_000;
+      const clientSignatureHex =
+        typeof req.body?.clientSignatureHex === 'string' ? req.body.clientSignatureHex : undefined;
+      const publicKeyHex =
+        typeof req.body?.publicKeyHex === 'string' ? req.body.publicKeyHex : undefined;
+      const signedPayload =
+        typeof req.body?.signedPayload === 'string' ? req.body.signedPayload : undefined;
+
       if (!sender.startsWith('0x')) {
         return res.status(400).json({ error: 'Valid sender address required.' });
       }
-      const tx = nebulaEngine.executePtb(network, sender, commands, gasBudget);
+      const tx = nebulaEngine.executePtb(network, sender, commands, gasBudget, {
+        clientSignatureHex,
+        publicKeyHex,
+        signedPayload,
+      });
       res.status(tx.status === 'success' ? 201 : 422).json(tx);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'PTB execution failed.' });
+      const msg = err instanceof Error ? err.message : 'PTB execution failed.';
+      const code = msg.includes('signature') ? 401 : 400;
+      res.status(code).json({ error: msg });
     }
   });
+
+  // Standard JSON-RPC 2.0 Node Endpoint (for external dApps, SDKs, and indexers)
+  const handleJsonRpc = (req: express.Request, res: express.Response) => {
+    const netParam = typeof req.params.network === 'string' ? req.params.network : 'testnet';
+    const network = parseNetwork(netParam);
+    if (!network) {
+      return res.status(400).json({ jsonrpc: '2.0', id: req.body?.id ?? null, error: { code: -32602, message: 'Invalid network' } });
+    }
+    const id = req.body?.id ?? 1;
+    const method = typeof req.body?.method === 'string' ? req.body.method : '';
+    const params = Array.isArray(req.body?.params) ? req.body.params : [];
+
+    try {
+      let result: unknown;
+      switch (method) {
+        case 'nebula_getChainIdentifier':
+          result = nebulaEngine.getMetrics(network).chainId;
+          break;
+        case 'nebula_getLatestCheckpointSequenceNumber':
+          result = String(nebulaEngine.getMetrics(network).checkpointHeight);
+          break;
+        case 'nebula_getCheckpoint':
+          result = nebulaEngine.getEntityDetail(network, 'checkpoint', String(params[0] ?? ''));
+          break;
+        case 'nebula_getObject':
+          result = nebulaEngine.getEntityDetail(network, 'object', String(params[0] ?? ''));
+          break;
+        case 'nebula_getBalance': {
+          const summary = nebulaEngine.getAddressSummary(network, String(params[0] ?? ''));
+          result = {
+            coinType: '0x2::neb::NEB',
+            coinObjectCount: summary.coinCount,
+            totalBalance: String(summary.totalBalanceMist),
+          };
+          break;
+        }
+        case 'nebula_getAllCoins': {
+          const summary = nebulaEngine.getAddressSummary(network, String(params[0] ?? ''));
+          result = summary.ownedObjects.filter((o) => o.type.includes('::coin::Coin'));
+          break;
+        }
+        case 'nebula_getTransactionBlock':
+          result = nebulaEngine.getEntityDetail(network, 'transaction', String(params[0] ?? ''));
+          break;
+        case 'nebula_getValidators':
+          result = nebulaEngine.getValidators(network);
+          break;
+        case 'nebula_executeTransactionBlock': {
+          const payload = (params[0] || {}) as Record<string, unknown>;
+          const sender = String(payload.sender || '');
+          const commands = Array.isArray(payload.commands) ? (payload.commands as PtbCommand[]) : [];
+          result = nebulaEngine.executePtb(network, sender, commands, Number(payload.gasBudget) || 50_000_000, {
+            clientSignatureHex: typeof payload.clientSignatureHex === 'string' ? payload.clientSignatureHex : undefined,
+            publicKeyHex: typeof payload.publicKeyHex === 'string' ? payload.publicKeyHex : undefined,
+            signedPayload: typeof payload.signedPayload === 'string' ? payload.signedPayload : undefined,
+          });
+          break;
+        }
+        default:
+          return res.status(404).json({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32601, message: `Method not found: ${method}` },
+          });
+      }
+      return res.json({ jsonrpc: '2.0', id, result });
+    } catch (err) {
+      return res.status(400).json({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32000, message: err instanceof Error ? err.message : 'RPC error' },
+      });
+    }
+  };
+
+  app.post('/rpc', handleJsonRpc);
+  app.post('/rpc/:network', handleJsonRpc);
 
   // Admin Authentication & Protocol Governance Routes
   app.get('/api/admin/status', (req, res) => {
@@ -269,16 +399,56 @@ async function startServer() {
     }
   });
 
+  app.post('/api/admin/:network/supply/mint', requireAdminAuth, (req, res) => {
+    const network = parseNetwork(req.params.network);
+    if (!network) return res.status(400).json({ error: 'Invalid network identifier.' });
+    try {
+      const recipient = typeof req.body?.recipient === 'string' ? req.body.recipient : '';
+      const amountNeb = Number(req.body?.amountNeb);
+      res.status(201).json(nebulaEngine.mintNativeSupply(network, recipient, amountNeb));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to mint NEB supply.' });
+    }
+  });
+
+  app.post('/api/admin/:network/supply/burn', requireAdminAuth, (req, res) => {
+    const network = parseNetwork(req.params.network);
+    if (!network) return res.status(400).json({ error: 'Invalid network identifier.' });
+    try {
+      const amountNeb = Number(req.body?.amountNeb);
+      res.json(nebulaEngine.burnTreasurySupply(network, amountNeb));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to burn NEB supply.' });
+    }
+  });
+
+  app.post('/api/admin/:network/supply/max', requireAdminAuth, (req, res) => {
+    const network = parseNetwork(req.params.network);
+    if (!network) return res.status(400).json({ error: 'Invalid network identifier.' });
+    try {
+      const maxSupplyNeb = Number(req.body?.maxSupplyNeb);
+      res.json(nebulaEngine.setMaxSupply(network, maxSupplyNeb));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update max supply.' });
+    }
+  });
+
   app.post('/api/admin/devnet/reset', requireAdminAuth, (_req, res) => {
     res.json(nebulaEngine.resetDevnet());
   });
+
+  const httpServer = http.createServer(app);
 
   // Serve Vite dev middlewares in development, or static dist/ in production
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -296,7 +466,7 @@ async function startServer() {
   }
 
   const PORT = 3000;
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Nebula node & explorer listening on http://0.0.0.0:${PORT}`);
   });
 }

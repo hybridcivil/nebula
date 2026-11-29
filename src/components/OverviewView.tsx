@@ -99,6 +99,57 @@ export function OverviewView({
         </div>
       </section>
 
+      {/* NEB Supply Economics Strip */}
+      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-200 dark:border-slate-800">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              NEB Native Supply &amp; Cap Accounting
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Live circulating supply derived from Coin&lt;NEB&gt; objects and validator staking pools, strictly bounded by max supply.
+            </p>
+          </div>
+          <div className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+            {((metrics.currentSupplyNeb / Math.max(1, metrics.maxSupplyNeb)) * 100).toFixed(2)}% of max cap utilized
+          </div>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5 pt-4">
+          <div>
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Current / Total Supply
+            </div>
+            <div className="mt-1.5 text-lg font-semibold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+              {metrics.currentSupplyNeb.toLocaleString()} NEB
+            </div>
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Max Supply Cap
+            </div>
+            <div className="mt-1.5 text-lg font-semibold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+              {metrics.maxSupplyNeb.toLocaleString()} NEB
+            </div>
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Cumulative Minted
+            </div>
+            <div className="mt-1.5 text-lg font-semibold font-mono text-emerald-600 dark:text-emerald-400 tabular-nums">
+              +{metrics.totalMintedNeb.toLocaleString()} NEB
+            </div>
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Cumulative Burned
+            </div>
+            <div className="mt-1.5 text-lg font-semibold font-mono text-amber-600 dark:text-amber-400 tabular-nums">
+              -{metrics.totalBurnedNeb.toLocaleString()} NEB
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Dual-Path Object Execution & Developer Entry Points */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
@@ -107,7 +158,7 @@ export function OverviewView({
               Object-Centric Dual Execution Engine
             </h2>
             <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-2xl">
-              Transactions touching only owned objects finalize via Byzantine consistent broadcast without waiting for global consensus. Shared-object transactions route through Mysticeti DAG ordering.
+              Transactions touching only owned objects finalize via Byzantine consistent broadcast without waiting for global consensus. Shared-object transactions route through Nebula DAG ordering.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -128,7 +179,7 @@ export function OverviewView({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-5">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-5">
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -141,21 +192,37 @@ export function OverviewView({
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
               Applies to <span className="font-mono text-slate-800 dark:text-slate-200">SplitCoins</span>,{' '}
               <span className="font-mono text-slate-800 dark:text-slate-200">MergeCoins</span>,{' '}
-              <span className="font-mono text-slate-800 dark:text-slate-200">TransferObjects</span>, and Move calls operating on single-owner objects. Executed in parallel across validators.
+              <span className="font-mono text-slate-800 dark:text-slate-200">TransferObjects</span>, and Move calls operating on single-owner objects.
             </p>
           </div>
 
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                02. Shared-Object Consensus Path
+                02. Shared-Object Consensus
               </span>
               <span className="text-xs font-mono text-sky-600 dark:text-sky-400">
-                Mysticeti DAG Ordering
+                Nebula DAG Ordering
               </span>
             </div>
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-              Applies to shared registries like AMM pools, NFT Forges, and DAO governance proposals. Validators agree on deterministic causal sequence prior to checkpoint commitment.
+              Applies to shared registries like AMM pools, NFT Forges, and DAO governance proposals. Validators commit deterministic causal order before checkpoint finality.
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                03. Persistent Node &amp; RPC
+              </span>
+              <span className="text-xs font-mono text-slate-600 dark:text-slate-400">
+                POST /rpc/{metrics.network}
+              </span>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              SQLite WAL ledger persistence paired with a JSON-RPC 2.0 interface supporting{' '}
+              <span className="font-mono text-slate-800 dark:text-slate-200">nebula_getObject</span>,{' '}
+              <span className="font-mono text-slate-800 dark:text-slate-200">nebula_getBalance</span>, and client-signed Ed25519 transactions.
             </p>
           </div>
         </div>

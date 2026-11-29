@@ -9,6 +9,7 @@ import type {
 } from '../shared/nebulaTypes';
 import type { InspectorTarget } from './EntityInspector';
 import { MIST_PER_NEB, formatNeb, shortTypeName, truncateHex } from '../utils/format';
+import { executeSignedPtb } from '../utils/webCryptoWallet';
 
 interface PtbBuilderViewProps {
   network: NetworkId;
@@ -17,6 +18,7 @@ interface PtbBuilderViewProps {
   objects: NebulaObject[];
   onTxExecuted: (tx: NebulaTransaction) => void;
   onInspect: (target: InspectorTarget) => void;
+  onOpenWalletTab?: () => void;
 }
 
 export function PtbBuilderView({
@@ -26,6 +28,7 @@ export function PtbBuilderView({
   objects,
   onTxExecuted,
   onInspect,
+  onOpenWalletTab,
 }: PtbBuilderViewProps) {
   const [commands, setCommands] = useState<PtbCommand[]>([]);
   const [newCmdKind, setNewCmdKind] = useState<'SplitCoins' | 'MergeCoins' | 'TransferObjects'>('SplitCoins');
@@ -88,16 +91,12 @@ export function PtbBuilderView({
     setExecuting(true);
     setError(null);
     try {
-      const res = await fetch(`/api/${network}/ptb`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sender: activeWallet.address,
-          commands,
-          gasBudget: Math.round(Number(gasBudgetNeb || 0.05) * MIST_PER_NEB),
-        }),
+      const { data } = await executeSignedPtb({
+        network,
+        sender: activeWallet.address,
+        commands,
+        gasBudget: Math.round(Number(gasBudgetNeb || 0.05) * MIST_PER_NEB),
       });
-      const data = await res.json();
       if (data && data.digest) {
         const tx = data as NebulaTransaction;
         setReceipt(tx);
@@ -122,14 +121,25 @@ export function PtbBuilderView({
       {/* Command Composer */}
       <div className="lg:col-span-7 space-y-6">
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
-          <div className="pb-4 border-b border-slate-200 dark:border-slate-800">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Programmable Transaction Block Composer
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Chain up to 1,024 heterogeneous commands into a single atomic transaction signed once by{' '}
-              <span className="font-mono">{activeWallet ? truncateHex(activeWallet.address, 8, 6) : 'active account'}</span>.
-            </p>
+          <div className="pb-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Programmable Transaction Block Composer
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Chain up to 1,024 heterogeneous commands into a single atomic transaction signed once by{' '}
+                <span className="font-mono">{activeWallet ? truncateHex(activeWallet.address, 8, 6) : 'your connected wallet'}</span>.
+              </p>
+            </div>
+            {!activeWallet && onOpenWalletTab && (
+              <button
+                type="button"
+                onClick={onOpenWalletTab}
+                className="px-3 py-1.5 text-xs font-medium bg-sky-600 text-white rounded-lg hover:bg-sky-700 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Connect Wallet
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-950 rounded-lg border border-slate-200 dark:border-slate-800 w-fit">

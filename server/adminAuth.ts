@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { ledgerDb } from './ledgerDb.ts';
 
 interface AdminCredentialStore {
   saltHex: string;
@@ -8,7 +9,7 @@ interface AdminCredentialStore {
 
 const SESSION_SECRET = process.env.ADMIN_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 const ACTIVE_TOKENS = new Map<string, number>();
-let claimedCredential: AdminCredentialStore | null = null;
+let claimedCredential: AdminCredentialStore | null = ledgerDb.loadAdminCredential();
 let claimingLocked = false;
 
 function hashWithScrypt(passcode: string, saltHex: string): string {
@@ -29,6 +30,9 @@ function verifyEnvPasscode(candidate: string, envSecret: string): boolean {
 }
 
 export function getAdminAuthStatus(bearerToken?: string) {
+  if (!claimedCredential) {
+    claimedCredential = ledgerDb.loadAdminCredential();
+  }
   const envPasscode = process.env.NEBULA_ADMIN_PASSCODE?.trim() || '';
   const configuredViaEnv = envPasscode.length > 0;
   const claimed = claimedCredential !== null;
@@ -47,7 +51,7 @@ export function claimAdminPasscode(passcode: string): string {
   if (envPasscode.length > 0) {
     throw new Error('Admin passcode is already configured via server environment variables.');
   }
-  if (claimedCredential !== null || claimingLocked) {
+  if (claimedCredential !== null || ledgerDb.loadAdminCredential() !== null || claimingLocked) {
     throw new Error('Admin passcode has already been claimed.');
   }
   const clean = passcode.trim();
@@ -60,6 +64,7 @@ export function claimAdminPasscode(passcode: string): string {
     const saltHex = crypto.randomBytes(16).toString('hex');
     const hashHex = hashWithScrypt(clean, saltHex);
     claimedCredential = { saltHex, hashHex };
+    ledgerDb.saveAdminCredential(claimedCredential);
     return issueAdminToken();
   } finally {
     claimingLocked = false;
@@ -80,6 +85,9 @@ export function loginAdmin(passcode: string): string {
     return issueAdminToken();
   }
 
+  if (!claimedCredential) {
+    claimedCredential = ledgerDb.loadAdminCredential();
+  }
   if (!claimedCredential) {
     throw new Error('Admin passcode has not been claimed yet.');
   }

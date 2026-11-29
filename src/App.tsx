@@ -4,10 +4,12 @@ import {
   Code2,
   Compass,
   Layers,
+  LogOut,
   Menu,
   Moon,
   Search,
   Shield,
+  Smartphone,
   Sun,
   Wallet,
   X,
@@ -31,9 +33,21 @@ import { MoveStudioView } from './components/MoveStudioView';
 import { PtbBuilderView } from './components/PtbBuilderView';
 import { WalletFaucetView } from './components/WalletFaucetView';
 import { AdminConsoleView } from './components/AdminConsoleView';
+import { LightNodeView } from './components/LightNodeView';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { formatNeb, truncateHex } from './utils/format';
+import {
+  generateBrowserEd25519Wallet,
+  getLocalWallets,
+  getStoredActiveAddress,
+  hasLocalSigningKey,
+  importBrowserEd25519Wallet,
+  initBrowserKeystore,
+  setStoredActiveAddress,
+} from './utils/webCryptoWallet';
 
-type NavTab = 'overview' | 'explorer' | 'studio' | 'ptb' | 'wallet' | 'admin';
+type NavTab = 'overview' | 'explorer' | 'studio' | 'ptb' | 'wallet' | 'lightnode' | 'admin';
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Compass }[] = [
   { id: 'overview', label: 'Overview', icon: Compass },
@@ -41,6 +55,7 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Compass }[] = [
   { id: 'studio', label: 'Move Studio', icon: Code2 },
   { id: 'ptb', label: 'PTB Builder', icon: Layers },
   { id: 'wallet', label: 'Wallet & Faucet', icon: Wallet },
+  { id: 'lightnode', label: 'Light Node & Peers', icon: Smartphone },
   { id: 'admin', label: 'Admin Console', icon: Shield },
 ];
 
@@ -58,7 +73,8 @@ export default function App() {
   const [validators, setValidators] = useState<ValidatorInfo[]>([]);
   const [templates, setTemplates] = useState<MoveTemplate[]>([]);
 
-  const [wallets, setWallets] = useState<WalletAccount[]>([]);
+  const [directoryWallets, setDirectoryWallets] = useState<WalletAccount[]>([]);
+  const [myWallets, setMyWallets] = useState<WalletAccount[]>([]);
   const [activeAddress, setActiveAddress] = useState<string>('');
   const [selectedPackageId, setSelectedPackageId] = useState<string | null>(null);
   const [inspectorTarget, setInspectorTarget] = useState<InspectorTarget | null>(null);
@@ -84,10 +100,26 @@ export default function App() {
 
   const loadWallets = useCallback(async () => {
     const res = await fetch('/api/wallets');
-    if (res.ok) {
-      const data = await res.json();
-      setWallets(data.accounts);
-      setActiveAddress(data.activeAddress);
+    const serverAccounts: WalletAccount[] = res.ok ? (await res.json()).accounts || [] : [];
+    await initBrowserKeystore(serverAccounts);
+    const refreshRes = await fetch('/api/wallets');
+    const finalAccounts: WalletAccount[] = refreshRes.ok
+      ? (await refreshRes.json()).accounts || serverAccounts
+      : serverAccounts;
+    const syncedLocals = await getLocalWallets(finalAccounts);
+
+    setDirectoryWallets(finalAccounts);
+    setMyWallets(syncedLocals);
+
+    const storedAddr = getStoredActiveAddress().toLowerCase();
+    const validMatch = syncedLocals.find((w) => w.address.toLowerCase() === storedAddr);
+    if (validMatch) {
+      setActiveAddress(validMatch.address);
+    } else {
+      setActiveAddress('');
+      if (storedAddr) {
+        setStoredActiveAddress(null);
+      }
     }
   }, []);
 
@@ -146,8 +178,9 @@ export default function App() {
   }, [network, searchQuery]);
 
   const activeWallet = useMemo(
-    () => wallets.find((w) => w.address === activeAddress) || wallets[0] || null,
-    [wallets, activeAddress]
+    () =>
+      myWallets.find((w) => w.address.toLowerCase() === activeAddress.toLowerCase()) || null,
+    [myWallets, activeAddress]
   );
 
   const activeBalanceMist = useMemo(() => {
@@ -163,29 +196,64 @@ export default function App() {
   }, [objects, activeWallet]);
 
   const handleSwitchWallet = async (address: string) => {
-    const res = await fetch('/api/wallets/active', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ address }),
-    });
-    if (res.ok) {
-      setActiveAddress(address);
+    if (!hasLocalSigningKey(address)) {
+      showToast('Signing key for this address is not stored on this device.');
+      return;
     }
+    setStoredActiveAddress(address);
+    setActiveAddress(address);
+  };
+
+  const handleDisconnectWallet = () => {
+    setStoredActiveAddress(null);
+    setActiveAddress('');
+    showToast('Wallet disconnected on this device.');
   };
 
   const handleCreateWallet = async (label: string) => {
-    const res = await fetch('/api/wallets', {
+    const walletLabel = label.trim() || `My Wallet ${myWallets.length + 1}`;
+    const { publicKeyHex } = await generateBrowserEd25519Wallet(walletLabel);
+    const res = await fetch('/api/wallets/register-browser', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ label }),
+      body: JSON.stringify({
+        label: walletLabel,
+        publicKeyHex,
+      }),
     });
-    if (res.ok) {
-      const acct = (await res.json()) as WalletAccount;
-      await loadWallets();
-      await handleSwitchWallet(acct.address);
-      await loadNetworkData(network);
-      showToast(`Created Ed25519 account ${acct.label}`);
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to register device wallet');
     }
+    const acct = data as WalletAccount;
+    setStoredActiveAddress(acct.address);
+    await loadWallets();
+    setActiveAddress(acct.address);
+    await loadNetworkData(network);
+    showToast(`Created private Ed25519 wallet ${acct.label}`);
+  };
+
+  const handleImportWallet = async (secretKeyHex: string, label: string) => {
+    const walletLabel = label.trim() || `Imported Wallet ${myWallets.length + 1}`;
+    const { publicKeyHex } = await importBrowserEd25519Wallet(secretKeyHex, walletLabel);
+    const res = await fetch('/api/wallets/register-browser', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        label: walletLabel,
+        publicKeyHex,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to register imported wallet');
+    }
+    const acct = data as WalletAccount;
+    setStoredActiveAddress(acct.address);
+    await loadWallets();
+    setActiveAddress(acct.address);
+    await loadNetworkData(network);
+    showToast(`Imported wallet ${truncateHex(acct.address, 8, 6)} to this device`);
   };
 
   const handleRequestFaucet = async (address: string, amountNeb = 10): Promise<NebulaTransaction> => {
@@ -203,7 +271,10 @@ export default function App() {
   };
 
   const handleQuickFaucet = async () => {
-    if (!activeWallet) return;
+    if (!activeWallet) {
+      setActiveTab('wallet');
+      return;
+    }
     if (network === 'mainnet') {
       setActiveTab('wallet');
       return;
@@ -318,25 +389,60 @@ export default function App() {
         </div>
 
         {/* Active Signer Footer Card */}
-        {activeWallet && (
-          <div className="p-4 border-t border-slate-200 dark:border-slate-800">
-            <button
-              type="button"
-              onClick={() => setActiveTab('wallet')}
-              className="w-full text-left p-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
-            >
-              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                {activeWallet.label}
+        <div className="p-4 border-t border-slate-200 dark:border-slate-800">
+          {activeWallet ? (
+            <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('wallet');
+                    setMobileMenuOpen(false);
+                  }}
+                  className="text-left min-w-0 flex-1 cursor-pointer"
+                >
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    {activeWallet.label}
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                    {truncateHex(activeWallet.address, 8, 6)}
+                  </div>
+                  <div className="text-xs font-mono font-semibold text-sky-600 dark:text-sky-400 mt-1.5 tabular-nums">
+                    {formatNeb(activeBalanceMist)} NEB
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDisconnectWallet}
+                  title="Disconnect wallet"
+                  aria-label="Disconnect wallet"
+                  className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-red-600 dark:text-slate-400 dark:hover:text-red-400 transition-colors cursor-pointer shrink-0"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
               </div>
-              <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                {truncateHex(activeWallet.address, 8, 6)}
+            </div>
+          ) : (
+            <div className="p-3 rounded-lg border border-dashed border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Wallet Disconnected
               </div>
-              <div className="text-xs font-mono font-semibold text-sky-600 dark:text-sky-400 mt-1.5 tabular-nums">
-                {formatNeb(activeBalanceMist)} NEB
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Create or connect a private Ed25519 key on this device.
               </div>
-            </button>
-          </div>
-        )}
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('wallet');
+                  setMobileMenuOpen(false);
+                }}
+                className="w-full py-1.5 px-3 text-xs font-medium bg-sky-600 text-white rounded-md hover:bg-sky-700 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Connect Wallet
+              </button>
+            </div>
+          )}
+        </div>
       </aside>
 
       {/* Main Content Area */}
@@ -416,6 +522,8 @@ export default function App() {
               )}
             </div>
 
+            <PWAInstallButton />
+
             <button
               type="button"
               onClick={() => setDarkMode((d) => !d)}
@@ -431,11 +539,13 @@ export default function App() {
               disabled={faucetBusy}
               className="px-4 py-2 text-xs font-medium bg-sky-600 text-white rounded-lg hover:bg-sky-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
             >
-              {network === 'mainnet'
-                ? 'Manage Wallet'
-                : faucetBusy
-                  ? 'Minting...'
-                  : 'Request 10 NEB'}
+              {!activeWallet
+                ? 'Connect Wallet'
+                : network === 'mainnet'
+                  ? 'Manage Wallet'
+                  : faucetBusy
+                    ? 'Minting...'
+                    : 'Request 10 NEB'}
             </button>
           </div>
         </header>
@@ -489,6 +599,7 @@ export default function App() {
               onSelectPackageId={setSelectedPackageId}
               onTxExecuted={handleTxExecuted}
               onInspect={setInspectorTarget}
+              onOpenWalletTab={() => setActiveTab('wallet')}
             />
           )}
 
@@ -496,24 +607,38 @@ export default function App() {
             <PtbBuilderView
               network={network}
               activeWallet={activeWallet}
-              wallets={wallets}
+              wallets={directoryWallets}
               objects={objects}
               onTxExecuted={handleTxExecuted}
               onInspect={setInspectorTarget}
+              onOpenWalletTab={() => setActiveTab('wallet')}
             />
           )}
 
           {activeTab === 'wallet' && (
             <WalletFaucetView
               network={network}
-              wallets={wallets}
+              myWallets={myWallets}
+              directoryWallets={directoryWallets}
               activeWallet={activeWallet}
               objects={objects}
               onSwitchWallet={handleSwitchWallet}
+              onDisconnectWallet={handleDisconnectWallet}
               onCreateWallet={handleCreateWallet}
+              onImportWallet={handleImportWallet}
               onRequestFaucet={handleRequestFaucet}
               onTxExecuted={handleTxExecuted}
               onInspect={setInspectorTarget}
+            />
+          )}
+
+          {activeTab === 'lightnode' && (
+            <LightNodeView
+              network={network}
+              activeWallet={activeWallet}
+              onTxExecuted={handleTxExecuted}
+              onInspect={setInspectorTarget}
+              onOpenWalletTab={() => setActiveTab('wallet')}
             />
           )}
 
@@ -528,6 +653,8 @@ export default function App() {
           )}
         </main>
       </div>
+
+      <OfflineIndicator />
 
       {/* Global Slide-over Entity Inspector */}
       <EntityInspector

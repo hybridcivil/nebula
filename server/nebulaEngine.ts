@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type {
   Checkpoint,
   GasSummary,
+  LightPeerNode,
   MovePackage,
   NebulaEvent,
   NebulaObject,
@@ -12,6 +13,7 @@ import type {
   PtbCommand,
   SearchResult,
   ValidatorInfo,
+  ValidatorSignature,
   WalletAccount,
 } from '../src/shared/nebulaTypes.ts';
 import {
@@ -19,12 +21,13 @@ import {
   compileMoveSource,
   extractFunctionBody,
 } from './moveEngine.ts';
+import { ledgerDb } from './ledgerDb.ts';
 
 export const MIST_PER_NEB = 1_000_000_000;
 
 interface StoredKeypair {
   account: WalletAccount;
-  privateKeyPem: string;
+  privateKeyPem: string | null;
 }
 
 interface NetworkState {
@@ -38,12 +41,16 @@ interface NetworkState {
   totalTransactions: number;
   referenceGasPrice: number;
   faucetAvailable: boolean;
+  maxSupplyNeb: number;
   totalSupplyNeb: number;
+  totalMintedNeb: number;
+  totalBurnedNeb: number;
   objects: Map<string, NebulaObject>;
   packages: Map<string, MovePackage>;
   transactions: NebulaTransaction[];
   checkpoints: Checkpoint[];
   validators: ValidatorInfo[];
+  peers: Map<string, LightPeerNode>;
 }
 
 function sha256Hex(input: string | Buffer): string {
@@ -215,9 +222,9 @@ export class NebulaEngine {
 
   constructor() {
     this.bootstrapWallets();
-    this.bootstrapNetwork('mainnet');
-    this.bootstrapNetwork('testnet');
-    this.bootstrapNetwork('devnet');
+    this.loadOrBootstrapNetwork('mainnet');
+    this.loadOrBootstrapNetwork('testnet');
+    this.loadOrBootstrapNetwork('devnet');
   }
 
   private createDeterministicWallet(label: string, seed: string): WalletAccount {
@@ -225,7 +232,7 @@ export class NebulaEngine {
     const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
     const pubDer = publicKey.export({ type: 'spki', format: 'der' });
     const rawPub = pubDer.subarray(-32);
-    // Sui Ed25519 address derivation: BLAKE2b/SHA256(0x00 || 32-byte pubkey)
+    // Ed25519 address derivation: SHA256(0x00 || 32-byte pubkey)
     const addressInput = Buffer.concat([Buffer.from([0x00]), rawPub]);
     const address = '0x' + sha256Hex(addressInput);
     const privPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
@@ -235,9 +242,11 @@ export class NebulaEngine {
       label,
       publicKeyHex: '0x' + rawPub.toString('hex'),
       keyScheme: 'Ed25519',
+      custody: 'node',
       createdAt: Date.now(),
     };
     this.wallets.set(address, { account, privateKeyPem: privPem });
+    ledgerDb.saveWallet(account, privPem);
     void seed;
     return account;
   }
@@ -251,17 +260,45 @@ export class NebulaEngine {
     return acct;
   }
 
+  public registerBrowserWallet(label: string, publicKeyHex: string): WalletAccount {
+    const cleanHex = publicKeyHex.replace(/^0x/, '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanHex)) {
+      throw new Error('Invalid 32-byte Ed25519 public key hex.');
+    }
+    const rawPub = Buffer.from(cleanHex, 'hex');
+    const address = '0x' + sha256Hex(Buffer.concat([Buffer.from([0x00]), rawPub]));
+    const existing = this.wallets.get(address);
+    if (existing) {
+      return existing.account;
+    }
+
+    const account: WalletAccount = {
+      address,
+      label: label.trim() || `Browser Key ${address.slice(0, 8)}`,
+      publicKeyHex: '0x' + cleanHex,
+      keyScheme: 'Ed25519',
+      custody: 'browser',
+      createdAt: Date.now(),
+    };
+    // Private key never leaves the user's browser; server stores public key only
+    this.wallets.set(address, { account, privateKeyPem: null });
+    ledgerDb.saveWallet(account, null);
+    this.mintFaucet('testnet', account.address, 10);
+    this.mintFaucet('devnet', account.address, 25);
+    return account;
+  }
+
   public getWallets(): { accounts: WalletAccount[]; activeAddress: string } {
     return {
       accounts: Array.from(this.wallets.values()).map((w) => w.account),
-      activeAddress: this.activeWalletAddress,
+      activeAddress: '',
     };
   }
 
   public setActiveWallet(address: string): WalletAccount {
     const found = this.wallets.get(address);
     if (!found) {
-      throw new Error('Wallet address not found in local keystore.');
+      throw new Error('Wallet address not found in keystore.');
     }
     this.activeWalletAddress = address;
     return found.account;
@@ -269,20 +306,198 @@ export class NebulaEngine {
 
   private signPayload(signerAddress: string, payload: string): string {
     const kp = this.wallets.get(signerAddress);
-    if (!kp) {
+    if (!kp || !kp.privateKeyPem) {
       return '0x' + sha256Hex(`system-sig:${signerAddress}:${payload}`);
     }
     const sig = crypto.sign(null, Buffer.from(payload), kp.privateKeyPem);
     return '0x' + sig.toString('hex');
   }
 
+  public verifyClientEd25519Signature(params: {
+    sender: string;
+    publicKeyHex: string;
+    signedPayload: string;
+    clientSignatureHex: string;
+  }): boolean {
+    const cleanPub = params.publicKeyHex.replace(/^0x/, '').toLowerCase();
+    const cleanSig = params.clientSignatureHex.replace(/^0x/, '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanPub) || !/^[0-9a-f]{128}$/.test(cleanSig)) {
+      return false;
+    }
+    const rawPub = Buffer.from(cleanPub, 'hex');
+    const derivedAddress = '0x' + sha256Hex(Buffer.concat([Buffer.from([0x00]), rawPub]));
+    if (derivedAddress.toLowerCase() !== params.sender.toLowerCase()) {
+      return false;
+    }
+    // Wrap 32-byte raw Ed25519 public key into DER SPKI ASN.1 header (RFC 8410)
+    const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
+    const pubKeyObj = crypto.createPublicKey({
+      key: Buffer.concat([spkiPrefix, rawPub]),
+      format: 'der',
+      type: 'spki',
+    });
+    return crypto.verify(
+      null,
+      Buffer.from(params.signedPayload),
+      pubKeyObj,
+      Buffer.from(cleanSig, 'hex')
+    );
+  }
+
   private bootstrapWallets() {
+    const saved = ledgerDb.loadWallets();
+    if (saved.length > 0) {
+      for (const row of saved) {
+        this.wallets.set(row.account.address, {
+          account: {
+            ...row.account,
+            custody: row.privateKeyPem ? 'node' : 'browser',
+          },
+          privateKeyPem: row.privateKeyPem,
+        });
+      }
+      this.activeWalletAddress = '';
+      return;
+    }
+
     const primary = this.createDeterministicWallet('Nebula Builder (Primary)', 'builder-1');
     const treasury = this.createDeterministicWallet('Protocol Treasury', 'treasury-2');
     const alice = this.createDeterministicWallet('Alice Validator Ops', 'alice-3');
-    this.activeWalletAddress = primary.address;
+    this.activeWalletAddress = '';
+    void primary;
     void treasury;
     void alice;
+  }
+
+  private computeCurrentSupplyNeb(state: NetworkState): number {
+    let liquidMist = 0;
+    for (const obj of state.objects.values()) {
+      if (obj.type === '0x2::coin::Coin<0x2::neb::NEB>') {
+        liquidMist += Number(obj.fields.balance || 0);
+      }
+    }
+    const stakedNeb = state.validators.reduce((s, v) => s + v.stakingPoolNeb, 0);
+    return Number((liquidMist / MIST_PER_NEB + stakedNeb).toFixed(4));
+  }
+
+  private getValidatorKeypair(network: NetworkId, validatorAddress: string) {
+    const seed = crypto
+      .createHash('sha256')
+      .update(`nebula-validator-ed25519:${network}:${validatorAddress}`)
+      .digest();
+    const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
+    const privateKey = crypto.createPrivateKey({
+      key: Buffer.concat([pkcs8Prefix, seed]),
+      format: 'der',
+      type: 'pkcs8',
+    });
+    const publicKey = crypto.createPublicKey(privateKey);
+    const pubDer = publicKey.export({ type: 'spki', format: 'der' });
+    const rawPub = pubDer.subarray(-32);
+    return {
+      privateKey,
+      publicKeyHex: '0x' + rawPub.toString('hex'),
+    };
+  }
+
+  private signCheckpointCertificate(state: NetworkState, cp: Checkpoint) {
+    const msg = `nebula-cp:${state.network}:${cp.sequenceNumber}:${cp.epoch}:${cp.digest}`;
+    const activeVals = state.validators.filter((v) => v.status === 'Active');
+    const committeeSignatures: ValidatorSignature[] = [];
+    let totalBps = 0;
+
+    for (const v of activeVals) {
+      const { privateKey, publicKeyHex } = this.getValidatorKeypair(state.network, v.address);
+      v.publicKeyHex = publicKeyHex;
+      const sig = crypto.sign(null, Buffer.from(msg), privateKey);
+      committeeSignatures.push({
+        validatorAddress: v.address,
+        validatorName: v.name,
+        publicKeyHex,
+        votingPower: v.votingPower,
+        signatureHex: '0x' + sig.toString('hex'),
+      });
+      totalBps += v.votingPower;
+    }
+
+    cp.quorumVotesBps = totalBps;
+    cp.committeeSignatures = committeeSignatures;
+  }
+
+  private loadOrBootstrapNetwork(network: NetworkId) {
+    const meta = ledgerDb.loadNetworkMeta(network);
+    if (meta) {
+      const peersMap = new Map<string, LightPeerNode>();
+      for (const peer of ledgerDb.loadPeers(network)) {
+        peersMap.set(peer.peerId, peer);
+      }
+      const state: NetworkState = {
+        ...meta,
+        objects: ledgerDb.loadObjects(network),
+        packages: ledgerDb.loadPackages(network),
+        transactions: ledgerDb.loadTransactions(network, 150),
+        checkpoints: ledgerDb.loadCheckpoints(network, 60),
+        validators: ledgerDb.loadValidators(network),
+        peers: peersMap,
+      };
+      for (const v of state.validators) {
+        if (!v.publicKeyHex) {
+          v.publicKeyHex = this.getValidatorKeypair(network, v.address).publicKeyHex;
+        }
+      }
+      for (const cp of state.checkpoints.slice(0, 10)) {
+        if (!cp.committeeSignatures || cp.committeeSignatures.length === 0) {
+          this.signCheckpointCertificate(state, cp);
+        }
+      }
+      const liveSupply = this.computeCurrentSupplyNeb(state);
+      state.totalSupplyNeb = liveSupply;
+      if (!state.maxSupplyNeb || state.maxSupplyNeb < liveSupply) {
+        state.maxSupplyNeb = Math.max(10_000_000_000, Math.ceil(liveSupply));
+      }
+      if (!state.totalMintedNeb || state.totalMintedNeb <= 0) {
+        state.totalMintedNeb = liveSupply;
+      }
+      this.networks.set(network, state);
+      this.persistNetworkMeta(state);
+      return;
+    }
+    this.bootstrapNetwork(network);
+  }
+
+  private persistNetworkMeta(state: NetworkState) {
+    ledgerDb.saveNetworkMeta({
+      network: state.network,
+      chainId: state.chainId,
+      epoch: state.epoch,
+      epochStartMs: state.epochStartMs,
+      epochDurationMs: state.epochDurationMs,
+      checkpointHeight: state.checkpointHeight,
+      dagRound: state.dagRound,
+      totalTransactions: state.totalTransactions,
+      referenceGasPrice: state.referenceGasPrice,
+      faucetAvailable: state.faucetAvailable,
+      maxSupplyNeb: state.maxSupplyNeb,
+      totalSupplyNeb: state.totalSupplyNeb,
+      totalMintedNeb: state.totalMintedNeb,
+      totalBurnedNeb: state.totalBurnedNeb,
+    });
+  }
+
+  private persistFullNetwork(state: NetworkState) {
+    ledgerDb.clearNetwork(state.network);
+    this.persistNetworkMeta(state);
+    ledgerDb.syncObjectsMap(state.network, state.objects);
+    for (const pkg of state.packages.values()) {
+      ledgerDb.savePackage(state.network, pkg);
+    }
+    for (const tx of state.transactions) {
+      ledgerDb.saveTransaction(state.network, tx);
+    }
+    for (const cp of state.checkpoints) {
+      ledgerDb.saveCheckpoint(state.network, cp);
+    }
+    ledgerDb.saveValidators(state.network, state.validators);
   }
 
   private bootstrapNetwork(network: NetworkId) {
@@ -297,7 +512,7 @@ export class NebulaEngine {
 
     const validatorSpecs = [
       { name: 'Nebula Foundation 01', power: 1650, stake: 18_400_000, comm: 2.0, apy: 3.42, quote: 750 },
-      { name: 'Mysticeti Core Labs', power: 1520, stake: 16_950_000, comm: 3.0, apy: 3.38, quote: 750 },
+      { name: 'Nebula Consensus Labs', power: 1520, stake: 16_950_000, comm: 3.0, apy: 3.38, quote: 750 },
       { name: 'Hyperion Staking', power: 1410, stake: 15_720_000, comm: 2.5, apy: 3.41, quote: 750 },
       { name: 'Aether Consensus', power: 1380, stake: 15_390_000, comm: 4.0, apy: 3.31, quote: 800 },
       { name: 'Vortex Cloud Nodes', power: 1290, stake: 14_380_000, comm: 5.0, apy: 3.24, quote: 750 },
@@ -306,21 +521,25 @@ export class NebulaEngine {
       { name: 'Meridian Custody', power: 690, stake: 7_690_000, comm: 4.5, apy: 3.29, quote: 850 },
     ];
 
-    const validators: ValidatorInfo[] = validatorSpecs.map((v, idx) => ({
-      address: makeHexId(`validator:${network}:${v.name}:${idx}`),
-      name: v.name,
-      description: `Institutional Mysticeti DAG validator operating on Nebula ${network}.`,
-      votingPower: v.power,
-      stakingPoolNeb: isMainnet ? v.stake : Math.round(v.stake * (isTestnet ? 0.45 : 0.15)),
-      commissionRate: v.comm,
-      apy: v.apy,
-      gasPriceQuote: isMainnet ? v.quote : referenceGasPrice,
-      nextEpochStake: isMainnet
-        ? Math.round(v.stake * 1.008)
-        : Math.round(v.stake * (isTestnet ? 0.46 : 0.16)),
-      dagRoundsCommitted: (isMainnet ? 482000 : isTestnet ? 140200 : 28400) + idx * 17,
-      status: 'Active',
-    }));
+    const validators: ValidatorInfo[] = validatorSpecs.map((v, idx) => {
+      const address = makeHexId(`validator:${network}:${v.name}:${idx}`);
+      return {
+        address,
+        name: v.name,
+        description: `Institutional Nebula DAG validator operating on Nebula ${network}.`,
+        publicKeyHex: this.getValidatorKeypair(network, address).publicKeyHex,
+        votingPower: v.power,
+        stakingPoolNeb: isMainnet ? v.stake : Math.round(v.stake * (isTestnet ? 0.45 : 0.15)),
+        commissionRate: v.comm,
+        apy: v.apy,
+        gasPriceQuote: isMainnet ? v.quote : referenceGasPrice,
+        nextEpochStake: isMainnet
+          ? Math.round(v.stake * 1.008)
+          : Math.round(v.stake * (isTestnet ? 0.46 : 0.16)),
+        dagRoundsCommitted: (isMainnet ? 482000 : isTestnet ? 140200 : 28400) + idx * 17,
+        status: 'Active',
+      };
+    });
 
     const state: NetworkState = {
       network,
@@ -333,12 +552,16 @@ export class NebulaEngine {
       totalTransactions,
       referenceGasPrice,
       faucetAvailable: network !== 'mainnet',
-      totalSupplyNeb: 10_000_000_000,
+      maxSupplyNeb: 10_000_000_000,
+      totalSupplyNeb: 0,
+      totalMintedNeb: 0,
+      totalBurnedNeb: 0,
       objects: new Map(),
       packages: new Map(),
       transactions: [],
       checkpoints: [],
       validators,
+      peers: new Map(),
     };
 
     this.networks.set(network, state);
@@ -552,8 +775,14 @@ export class NebulaEngine {
       true
     );
 
-    // Ensure checkpoints exist
+    // Compute live genesis circulating supply & initialize supply counters
+    const genesisSupply = this.computeCurrentSupplyNeb(state);
+    state.totalSupplyNeb = genesisSupply;
+    state.totalMintedNeb = Number((genesisSupply + state.totalBurnedNeb).toFixed(4));
+
+    // Ensure checkpoints exist and persist initial genesis snapshot
     this.buildInitialCheckpoints(state);
+    this.persistFullNetwork(state);
   }
 
   private seedSystemPackages(state: NetworkState, now: number) {
@@ -699,7 +928,7 @@ export class NebulaEngine {
       seen.add(tx.checkpoint);
       const cpTxs = state.transactions.filter((t) => t.checkpoint === tx.checkpoint);
       const cpDigest = makeDigest(`cp-${state.network}-${tx.checkpoint}`);
-      state.checkpoints.unshift({
+      const cp: Checkpoint = {
         sequenceNumber: tx.checkpoint,
         digest: cpDigest,
         epoch: tx.epoch,
@@ -712,7 +941,9 @@ export class NebulaEngine {
           storageCost: cpTxs.reduce((s, t) => s + t.gas.storageCost, 0),
           storageRebate: cpTxs.reduce((s, t) => s + t.gas.storageRebate, 0),
         },
-      });
+      };
+      this.signCheckpointCertificate(state, cp);
+      state.checkpoints.unshift(cp);
       prevDigest = cpDigest;
     }
   }
@@ -741,7 +972,7 @@ export class NebulaEngine {
       });
 
       const prevCp = state.checkpoints[0];
-      state.checkpoints.unshift({
+      const cp: Checkpoint = {
         sequenceNumber: state.checkpointHeight,
         digest: makeDigest(`cp-${state.network}-${state.checkpointHeight}-${now}`),
         epoch: state.epoch,
@@ -754,10 +985,16 @@ export class NebulaEngine {
           storageCost: txDelta * 120_000,
           storageRebate: txDelta * 90_000,
         },
-      });
+      };
+      this.signCheckpointCertificate(state, cp);
+      state.checkpoints.unshift(cp);
       if (state.checkpoints.length > 60) {
         state.checkpoints.length = 60;
       }
+      this.persistNetworkMeta(state);
+      ledgerDb.saveCheckpoint(state.network, cp);
+      if (clock) ledgerDb.upsertObject(state.network, clock);
+      ledgerDb.saveValidators(state.network, state.validators);
     }
   }
 
@@ -777,6 +1014,8 @@ export class NebulaEngine {
     const totalStakedNeb = state.validators.reduce((s, v) => s + v.stakingPoolNeb, 0);
     const baseTps = network === 'mainnet' ? 4680 : network === 'testnet' ? 1380 : 340;
     const tps = baseTps + (state.dagRound % 95);
+    const currentSupplyNeb = this.computeCurrentSupplyNeb(state);
+    state.totalSupplyNeb = currentSupplyNeb;
 
     return {
       network: state.network,
@@ -790,7 +1029,11 @@ export class NebulaEngine {
       activeValidators: state.validators.filter((v) => v.status === 'Active').length,
       referenceGasPrice: state.referenceGasPrice,
       tps,
-      totalSupplyNeb: state.totalSupplyNeb,
+      maxSupplyNeb: state.maxSupplyNeb,
+      currentSupplyNeb,
+      totalMintedNeb: Number(state.totalMintedNeb.toFixed(4)),
+      totalBurnedNeb: Number(state.totalBurnedNeb.toFixed(4)),
+      totalSupplyNeb: currentSupplyNeb,
       totalStakedNeb,
       faucetAvailable: state.faucetAvailable,
     };
@@ -969,6 +1212,16 @@ export class NebulaEngine {
     if (!recipientAddress || !recipientAddress.startsWith('0x')) {
       throw new Error('Invalid Nebula recipient address.');
     }
+    if (!Number.isFinite(amountNeb) || amountNeb <= 0) {
+      throw new Error('Faucet mint amount must be greater than 0 NEB.');
+    }
+
+    const currentSupply = this.computeCurrentSupplyNeb(state);
+    if (currentSupply + amountNeb > state.maxSupplyNeb) {
+      throw new Error(
+        `Mint rejected: exceeds max supply cap (${state.maxSupplyNeb.toLocaleString()} NEB).`
+      );
+    }
 
     const now = Date.now();
     const txDigest = makeDigest(`faucet:${network}:${recipientAddress}:${now}:${Math.random()}`);
@@ -977,6 +1230,8 @@ export class NebulaEngine {
 
     state.checkpointHeight += 1;
     state.totalTransactions += 1;
+    state.totalMintedNeb = Number((state.totalMintedNeb + amountNeb).toFixed(4));
+    state.totalSupplyNeb = this.computeCurrentSupplyNeb(state);
 
     const tx: NebulaTransaction = {
       digest: txDigest,
@@ -1028,6 +1283,9 @@ export class NebulaEngine {
 
     state.transactions.unshift(tx);
     this.recordTxCheckpoint(state, tx);
+    ledgerDb.upsertObject(state.network, coin);
+    ledgerDb.saveTransaction(state.network, tx);
+    this.persistNetworkMeta(state);
     return tx;
   }
 
@@ -1035,16 +1293,49 @@ export class NebulaEngine {
     network: NetworkId,
     sender: string,
     commands: PtbCommand[],
-    gasBudget = 50_000_000
+    gasBudget = 50_000_000,
+    clientAuth?: {
+      clientSignatureHex?: string;
+      publicKeyHex?: string;
+      signedPayload?: string;
+    }
   ): NebulaTransaction {
     const state = this.getNetworkState(network);
-    const res = this.executePtbInternal(state, sender, commands, Date.now(), false, gasBudget);
+
+    if (!clientAuth?.clientSignatureHex || !clientAuth?.publicKeyHex || !clientAuth?.signedPayload) {
+      throw new Error('Ed25519 client signature is required to authorize this transaction.');
+    }
+
+    const ok = this.verifyClientEd25519Signature({
+      sender,
+      publicKeyHex: clientAuth.publicKeyHex,
+      signedPayload: clientAuth.signedPayload,
+      clientSignatureHex: clientAuth.clientSignatureHex,
+    });
+    if (!ok) {
+      throw new Error('Invalid Ed25519 signature for transaction sender.');
+    }
+    const expectedCmdHash = sha256Hex(JSON.stringify(commands));
+    if (!clientAuth.signedPayload.includes(expectedCmdHash)) {
+      throw new Error('Signed payload command digest mismatch.');
+    }
+    const verifiedClientSig = '0x' + clientAuth.clientSignatureHex.replace(/^0x/, '');
+
+    const res = this.executePtbInternal(
+      state,
+      sender,
+      commands,
+      Date.now(),
+      false,
+      gasBudget,
+      verifiedClientSig
+    );
     return res.tx;
   }
 
   private recordTxCheckpoint(state: NetworkState, tx: NebulaTransaction) {
     const prevCp = state.checkpoints[0];
-    state.checkpoints.unshift({
+    const cp: Checkpoint = {
       sequenceNumber: tx.checkpoint,
       digest: makeDigest(`cp-${state.network}-${tx.checkpoint}-${tx.digest}`),
       epoch: tx.epoch,
@@ -1057,10 +1348,13 @@ export class NebulaEngine {
         storageCost: tx.gas.storageCost,
         storageRebate: tx.gas.storageRebate,
       },
-    });
+    };
+    this.signCheckpointCertificate(state, cp);
+    state.checkpoints.unshift(cp);
     if (state.checkpoints.length > 60) {
       state.checkpoints.length = 60;
     }
+    ledgerDb.saveCheckpoint(state.network, cp);
   }
 
   private executePtbInternal(
@@ -1069,7 +1363,8 @@ export class NebulaEngine {
     commands: PtbCommand[],
     timestamp: number,
     skipCheckpointAppend: boolean,
-    gasBudget = 50_000_000
+    gasBudget = 50_000_000,
+    explicitSignature?: string
   ): { tx: NebulaTransaction; createdPackages: string[] } {
     if (!commands || commands.length === 0) {
       throw new Error('Programmable Transaction Block must contain at least one command.');
@@ -1369,16 +1664,19 @@ export class NebulaEngine {
     const activeGasCoin = state.objects.get(gasCoin.objectId);
     if (activeGasCoin) {
       const prevBal = Number(activeGasCoin.fields.balance || 0);
-      activeGasCoin.fields.balance = Math.max(0, prevBal - netGasUsed);
+      const deductedMist = Math.min(prevBal, netGasUsed);
+      activeGasCoin.fields.balance = prevBal - deductedMist;
       activeGasCoin.version += 1;
       activeGasCoin.previousTransaction = txDigest;
       activeGasCoin.updatedAt = timestamp;
       activeGasCoin.digest = makeDigest(`${activeGasCoin.objectId}:${activeGasCoin.version}:${timestamp}`);
       mutatedObjectIds.add(activeGasCoin.objectId);
+      state.totalBurnedNeb = Number((state.totalBurnedNeb + deductedMist / MIST_PER_NEB).toFixed(6));
     }
 
     state.checkpointHeight += 1;
     state.totalTransactions += 1;
+    state.totalSupplyNeb = this.computeCurrentSupplyNeb(state);
     if (touchesSharedObject) {
       state.dagRound += 1;
     }
@@ -1410,12 +1708,19 @@ export class NebulaEngine {
         gasPrice: state.referenceGasPrice,
         gasBudget,
       },
-      signature: this.signPayload(sender, txDigest),
+      signature: explicitSignature || this.signPayload(sender, txDigest),
     };
 
     state.transactions.unshift(tx);
     if (!skipCheckpointAppend) {
       this.recordTxCheckpoint(state, tx);
+      ledgerDb.syncObjectsMap(state.network, state.objects);
+      for (const pkgId of createdPackages) {
+        const pkg = state.packages.get(pkgId);
+        if (pkg) ledgerDb.savePackage(state.network, pkg);
+      }
+      ledgerDb.saveTransaction(state.network, tx);
+      this.persistNetworkMeta(state);
     }
 
     return { tx, createdPackages };
@@ -1723,6 +2028,8 @@ export class NebulaEngine {
     const treasurySummary = treasuryWallet
       ? this.getAddressSummary(network, treasuryWallet.address)
       : null;
+    const currentSupplyNeb = this.computeCurrentSupplyNeb(state);
+    state.totalSupplyNeb = currentSupplyNeb;
 
     return {
       network: state.network,
@@ -1732,6 +2039,13 @@ export class NebulaEngine {
       safeMode: Boolean(sysState?.fields?.safe_mode),
       systemStateObjectId: padSystemId('5'),
       validators: state.validators,
+      supply: {
+        maxSupplyNeb: state.maxSupplyNeb,
+        currentSupplyNeb,
+        totalSupplyNeb: currentSupplyNeb,
+        totalMintedNeb: Number(state.totalMintedNeb.toFixed(4)),
+        totalBurnedNeb: Number(state.totalBurnedNeb.toFixed(4)),
+      },
       treasury: treasurySummary
         ? {
             label: treasuryWallet!.label,
@@ -1751,16 +2065,22 @@ export class NebulaEngine {
     state.dagRound += 1;
     state.totalTransactions += 1;
 
-    // Distribute staking rewards and activate any pending validators
+    // Distribute staking rewards capped strictly at maxSupplyNeb and activate pending validators
+    const remainingCap = Math.max(0, state.maxSupplyNeb - this.computeCurrentSupplyNeb(state));
+    let distributedRewards = 0;
     for (const v of state.validators) {
       if (v.status === 'Pending') {
         v.status = 'Active';
       }
-      const rewardNeb = Math.round(v.stakingPoolNeb * (v.apy / 100 / 365));
+      const rawReward = Math.round(v.stakingPoolNeb * (v.apy / 100 / 365));
+      const rewardNeb = Math.min(rawReward, Math.max(0, Math.floor(remainingCap - distributedRewards)));
       v.stakingPoolNeb += rewardNeb;
+      distributedRewards += rewardNeb;
       v.nextEpochStake = Math.round(v.stakingPoolNeb * 1.004);
       v.dagRoundsCommitted += 120;
     }
+    state.totalMintedNeb = Number((state.totalMintedNeb + distributedRewards).toFixed(4));
+    state.totalSupplyNeb = this.computeCurrentSupplyNeb(state);
 
     // Rebalance voting power to sum to 10,000 bps
     const activeVals = state.validators.filter((v) => v.status === 'Active');
@@ -1823,6 +2143,10 @@ export class NebulaEngine {
 
     state.transactions.unshift(tx);
     this.recordTxCheckpoint(state, tx);
+    ledgerDb.saveTransaction(state.network, tx);
+    if (sysObj) ledgerDb.upsertObject(state.network, sysObj);
+    ledgerDb.saveValidators(state.network, state.validators);
+    this.persistNetworkMeta(state);
     return this.getAdminSnapshot(network);
   }
 
@@ -1835,7 +2159,9 @@ export class NebulaEngine {
       sysObj.version += 1;
       sysObj.fields.reference_gas_price = cleanPrice;
       sysObj.updatedAt = Date.now();
+      ledgerDb.upsertObject(state.network, sysObj);
     }
+    this.persistNetworkMeta(state);
     return this.getAdminSnapshot(network);
   }
 
@@ -1846,6 +2172,7 @@ export class NebulaEngine {
       sysObj.version += 1;
       sysObj.fields.safe_mode = enabled;
       sysObj.updatedAt = Date.now();
+      ledgerDb.upsertObject(state.network, sysObj);
     }
     return this.getAdminSnapshot(network);
   }
@@ -1856,6 +2183,7 @@ export class NebulaEngine {
       throw new Error('Faucet cannot be enabled on Mainnet.');
     }
     state.faucetAvailable = enabled;
+    this.persistNetworkMeta(state);
     return this.getAdminSnapshot(network);
   }
 
@@ -1872,10 +2200,12 @@ export class NebulaEngine {
     const commission = Math.min(25, Math.max(0, Number(params.commissionRate) || 3));
     const gasQuote = Math.min(50_000, Math.max(100, Math.round(params.gasPriceQuote || state.referenceGasPrice)));
 
+    const valAddress = makeHexId(`validator:${network}:${name}:${Date.now()}`);
     const newVal: ValidatorInfo = {
-      address: makeHexId(`validator:${network}:${name}:${Date.now()}`),
+      address: valAddress,
       name,
-      description: `Operator-provisioned Mysticeti validator node on Nebula ${network}.`,
+      description: `Operator-provisioned Nebula DAG validator node on Nebula ${network}.`,
+      publicKeyHex: this.getValidatorKeypair(network, valAddress).publicKeyHex,
       votingPower: 0,
       stakingPoolNeb: stake,
       commissionRate: commission,
@@ -1893,6 +2223,7 @@ export class NebulaEngine {
       v.votingPower = Math.max(10, Math.round((v.stakingPoolNeb / totalStake) * 10000));
     }
 
+    ledgerDb.saveValidators(state.network, state.validators);
     return this.getAdminSnapshot(network);
   }
 
@@ -1911,7 +2242,299 @@ export class NebulaEngine {
           ? Math.max(10, Math.round((v.stakingPoolNeb / totalStake) * 10000))
           : 0;
     }
+    ledgerDb.saveValidators(state.network, state.validators);
     return this.getAdminSnapshot(network);
+  }
+
+  public mintNativeSupply(network: NetworkId, recipientAddress: string, amountNeb: number) {
+    const state = this.getNetworkState(network);
+    const recipient = recipientAddress.trim();
+    if (!recipient.startsWith('0x') || recipient.length < 10) {
+      throw new Error('Valid 0x... recipient address is required.');
+    }
+    if (!Number.isFinite(amountNeb) || amountNeb <= 0) {
+      throw new Error('Mint amount must be greater than 0 NEB.');
+    }
+    const currentSupply = this.computeCurrentSupplyNeb(state);
+    if (currentSupply + amountNeb > state.maxSupplyNeb) {
+      throw new Error(
+        `Mint rejected: ${(currentSupply + amountNeb).toLocaleString()} NEB exceeds Max Supply cap (${state.maxSupplyNeb.toLocaleString()} NEB).`
+      );
+    }
+
+    const now = Date.now();
+    const txDigest = makeDigest(`admin-mint:${network}:${recipient}:${now}:${Math.random()}`);
+    const amountMist = Math.round(amountNeb * MIST_PER_NEB);
+    const coin = this.createCoinObject(state, recipient, amountMist, txDigest, now);
+
+    state.checkpointHeight += 1;
+    state.totalTransactions += 1;
+    state.totalMintedNeb = Number((state.totalMintedNeb + amountNeb).toFixed(4));
+    state.totalSupplyNeb = this.computeCurrentSupplyNeb(state);
+
+    const tx: NebulaTransaction = {
+      digest: txDigest,
+      network,
+      sender: padSystemId('0'),
+      checkpoint: state.checkpointHeight,
+      epoch: state.epoch,
+      timestamp: now,
+      executionPath: 'Consensus',
+      dagRound: state.dagRound,
+      status: 'success',
+      kind: 'ProgrammableTransaction',
+      commands: [
+        {
+          kind: 'TransferObjects',
+          objectIds: [coin.objectId],
+          recipient,
+        },
+      ],
+      inputObjectIds: [padSystemId('5')],
+      createdObjectIds: [coin.objectId],
+      mutatedObjectIds: [],
+      deletedObjectIds: [],
+      events: [
+        {
+          id: `${txDigest}:0`,
+          packageId: padSystemId('2'),
+          module: 'treasury',
+          type: '0x2::treasury::TreasuryMint',
+          sender: padSystemId('0'),
+          parsedJson: {
+            recipient,
+            amount_neb: amountNeb,
+            amount_mist: amountMist,
+            new_current_supply_neb: state.totalSupplyNeb,
+            max_supply_neb: state.maxSupplyNeb,
+          },
+        },
+      ],
+      gas: {
+        computationCost: 0,
+        storageCost: 0,
+        storageRebate: 0,
+        nonRefundableStorageFee: 0,
+        netGasUsed: 0,
+        gasPrice: state.referenceGasPrice,
+        gasBudget: 0,
+      },
+      signature: this.signPayload(padSystemId('0'), txDigest),
+    };
+
+    state.transactions.unshift(tx);
+    this.recordTxCheckpoint(state, tx);
+    ledgerDb.upsertObject(state.network, coin);
+    ledgerDb.saveTransaction(state.network, tx);
+    this.persistNetworkMeta(state);
+    return this.getAdminSnapshot(network);
+  }
+
+  public burnTreasurySupply(network: NetworkId, amountNeb: number) {
+    const state = this.getNetworkState(network);
+    if (!Number.isFinite(amountNeb) || amountNeb <= 0) {
+      throw new Error('Burn amount must be greater than 0 NEB.');
+    }
+    const treasuryWallet = Array.from(this.wallets.values())[1]?.account;
+    if (!treasuryWallet) {
+      throw new Error('Protocol Treasury wallet is not initialized.');
+    }
+
+    const burnMist = Math.round(amountNeb * MIST_PER_NEB);
+    const treasuryCoins = Array.from(state.objects.values())
+      .filter(
+        (o) =>
+          o.type === '0x2::coin::Coin<0x2::neb::NEB>' &&
+          o.owner.kind === 'AddressOwner' &&
+          o.owner.address.toLowerCase() === treasuryWallet.address.toLowerCase()
+      )
+      .sort((a, b) => Number(b.fields.balance || 0) - Number(a.fields.balance || 0));
+
+    const totalTreasuryMist = treasuryCoins.reduce((sum, c) => sum + Number(c.fields.balance || 0), 0);
+    if (burnMist > totalTreasuryMist) {
+      throw new Error(
+        `Insufficient Protocol Treasury balance (${(totalTreasuryMist / MIST_PER_NEB).toLocaleString()} NEB available).`
+      );
+    }
+
+    const now = Date.now();
+    const txDigest = makeDigest(`admin-burn:${network}:${now}:${Math.random()}`);
+    let remaining = burnMist;
+    const mutatedIds: string[] = [];
+    const deletedIds: string[] = [];
+
+    for (const coin of treasuryCoins) {
+      if (remaining <= 0) break;
+      const bal = Number(coin.fields.balance || 0);
+      if (bal <= remaining) {
+        remaining -= bal;
+        state.objects.delete(coin.objectId);
+        deletedIds.push(coin.objectId);
+      } else {
+        coin.fields.balance = bal - remaining;
+        coin.version += 1;
+        coin.previousTransaction = txDigest;
+        coin.updatedAt = now;
+        coin.digest = makeDigest(`${coin.objectId}:${coin.version}:${now}`);
+        mutatedIds.push(coin.objectId);
+        remaining = 0;
+      }
+    }
+
+    state.checkpointHeight += 1;
+    state.totalTransactions += 1;
+    state.totalBurnedNeb = Number((state.totalBurnedNeb + amountNeb).toFixed(4));
+    state.totalSupplyNeb = this.computeCurrentSupplyNeb(state);
+
+    const tx: NebulaTransaction = {
+      digest: txDigest,
+      network,
+      sender: treasuryWallet.address,
+      checkpoint: state.checkpointHeight,
+      epoch: state.epoch,
+      timestamp: now,
+      executionPath: 'Consensus',
+      dagRound: state.dagRound,
+      status: 'success',
+      kind: 'ProgrammableTransaction',
+      commands: [],
+      inputObjectIds: [...mutatedIds, ...deletedIds],
+      createdObjectIds: [],
+      mutatedObjectIds: mutatedIds,
+      deletedObjectIds: deletedIds,
+      events: [
+        {
+          id: `${txDigest}:0`,
+          packageId: padSystemId('2'),
+          module: 'treasury',
+          type: '0x2::treasury::TreasuryBurn',
+          sender: treasuryWallet.address,
+          parsedJson: {
+            treasury: treasuryWallet.address,
+            amount_neb: amountNeb,
+            amount_mist: burnMist,
+            new_current_supply_neb: state.totalSupplyNeb,
+          },
+        },
+      ],
+      gas: {
+        computationCost: 0,
+        storageCost: 0,
+        storageRebate: 0,
+        nonRefundableStorageFee: 0,
+        netGasUsed: 0,
+        gasPrice: state.referenceGasPrice,
+        gasBudget: 0,
+      },
+      signature: this.signPayload(treasuryWallet.address, txDigest),
+    };
+
+    state.transactions.unshift(tx);
+    this.recordTxCheckpoint(state, tx);
+    ledgerDb.syncObjectsMap(state.network, state.objects);
+    ledgerDb.saveTransaction(state.network, tx);
+    this.persistNetworkMeta(state);
+    return this.getAdminSnapshot(network);
+  }
+
+  public setMaxSupply(network: NetworkId, newMaxSupplyNeb: number) {
+    const state = this.getNetworkState(network);
+    if (!Number.isFinite(newMaxSupplyNeb) || newMaxSupplyNeb <= 0) {
+      throw new Error('Max supply must be a positive number.');
+    }
+    const cleanCap = Math.round(newMaxSupplyNeb);
+    const currentSupply = this.computeCurrentSupplyNeb(state);
+    if (cleanCap < currentSupply) {
+      throw new Error(
+        `Max supply (${cleanCap.toLocaleString()} NEB) cannot be lower than current circulating supply (${currentSupply.toLocaleString()} NEB).`
+      );
+    }
+    state.maxSupplyNeb = cleanCap;
+    this.persistNetworkMeta(state);
+    return this.getAdminSnapshot(network);
+  }
+
+  public getLightSyncBundle(network: NetworkId) {
+    const state = this.getNetworkState(network);
+    const peers = Array.from(state.peers.values()).sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+    return {
+      network: state.network,
+      chainId: state.chainId,
+      epoch: state.epoch,
+      checkpointHeight: state.checkpointHeight,
+      quorumThresholdBps: 6667,
+      validators: state.validators,
+      checkpoints: state.checkpoints.slice(0, 6),
+      peers,
+    };
+  }
+
+  public registerPeerHeartbeat(
+    network: NetworkId,
+    payload: {
+      peerId: string;
+      label: string;
+      publicKeyHex: string;
+      deviceType: 'mobile' | 'desktop';
+      verifiedCheckpoint: number;
+      verifiedDigest: string;
+      verifiedQuorumBps: number;
+      timestamp: number;
+      signatureHex: string;
+    }
+  ): LightPeerNode[] {
+    const state = this.getNetworkState(network);
+    const cleanPub = payload.publicKeyHex.replace(/^0x/, '').toLowerCase();
+    const cleanSig = payload.signatureHex.replace(/^0x/, '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanPub) || !/^[0-9a-f]{128}$/.test(cleanSig)) {
+      throw new Error('Invalid Ed25519 key or signature format for peer heartbeat.');
+    }
+
+    const rawPub = Buffer.from(cleanPub, 'hex');
+    const expectedPeerId = 'peer_' + sha256Hex(rawPub).slice(0, 16);
+    if (payload.peerId !== expectedPeerId) {
+      throw new Error('Peer ID does not match Ed25519 public key.');
+    }
+
+    if (Math.abs(Date.now() - payload.timestamp) > 5 * 60 * 1000) {
+      throw new Error('Peer attestation timestamp expired.');
+    }
+
+    const canonicalMsg = `nebula-peer:${network}:${payload.peerId}:${payload.verifiedCheckpoint}:${payload.verifiedDigest}:${payload.verifiedQuorumBps}:${payload.timestamp}`;
+    const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
+    const pubKeyObj = crypto.createPublicKey({
+      key: Buffer.concat([spkiPrefix, rawPub]),
+      format: 'der',
+      type: 'spki',
+    });
+
+    const verified = crypto.verify(
+      null,
+      Buffer.from(canonicalMsg),
+      pubKeyObj,
+      Buffer.from(cleanSig, 'hex')
+    );
+    if (!verified) {
+      throw new Error('Invalid Ed25519 peer attestation signature.');
+    }
+
+    const cleanLabel = payload.label.trim().slice(0, 32) || expectedPeerId;
+    const node: LightPeerNode = {
+      peerId: expectedPeerId,
+      label: cleanLabel,
+      publicKeyHex: '0x' + cleanPub,
+      deviceType: payload.deviceType === 'mobile' ? 'mobile' : 'desktop',
+      network,
+      verifiedCheckpoint: Number(payload.verifiedCheckpoint),
+      verifiedDigest: String(payload.verifiedDigest),
+      verifiedQuorumBps: Number(payload.verifiedQuorumBps),
+      lastSeenAt: Date.now(),
+      signatureHex: '0x' + cleanSig,
+    };
+
+    state.peers.set(node.peerId, node);
+    ledgerDb.savePeer(network, node);
+    return Array.from(state.peers.values()).sort((a, b) => b.lastSeenAt - a.lastSeenAt);
   }
 
   public resetDevnet() {

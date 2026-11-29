@@ -117,6 +117,14 @@ export interface NebulaTransaction {
   signature: string;
 }
 
+export interface ValidatorSignature {
+  validatorAddress: string;
+  validatorName: string;
+  publicKeyHex: string;
+  votingPower: number;
+  signatureHex: string;
+}
+
 export interface Checkpoint {
   sequenceNumber: number;
   digest: string;
@@ -130,12 +138,15 @@ export interface Checkpoint {
     storageCost: number;
     storageRebate: number;
   };
+  quorumVotesBps?: number;
+  committeeSignatures?: ValidatorSignature[];
 }
 
 export interface ValidatorInfo {
   address: string;
   name: string;
   description: string;
+  publicKeyHex?: string;
   votingPower: number;
   stakingPoolNeb: number;
   commissionRate: number;
@@ -146,12 +157,35 @@ export interface ValidatorInfo {
   status: 'Active' | 'Pending';
 }
 
+export interface LightPeerNode {
+  peerId: string;
+  label: string;
+  publicKeyHex: string;
+  deviceType: 'mobile' | 'desktop';
+  network: NetworkId;
+  verifiedCheckpoint: number;
+  verifiedDigest: string;
+  verifiedQuorumBps: number;
+  lastSeenAt: number;
+  signatureHex: string;
+}
+
 export interface WalletAccount {
   address: string;
   label: string;
   publicKeyHex: string;
   keyScheme: 'Ed25519';
+  custody?: 'node' | 'browser';
   createdAt: number;
+}
+
+export interface ClientSignedPtbRequest {
+  sender: string;
+  commands: PtbCommand[];
+  gasBudget?: number;
+  clientSignatureHex?: string;
+  publicKeyHex?: string;
+  signedPayload?: string;
 }
 
 export interface NetworkMetrics {
@@ -166,6 +200,10 @@ export interface NetworkMetrics {
   activeValidators: number;
   referenceGasPrice: number;
   tps: number;
+  maxSupplyNeb: number;
+  currentSupplyNeb: number;
+  totalMintedNeb: number;
+  totalBurnedNeb: number;
   totalSupplyNeb: number;
   totalStakedNeb: number;
   faucetAvailable: boolean;

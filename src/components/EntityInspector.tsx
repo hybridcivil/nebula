@@ -541,7 +541,7 @@ function CheckpointDetailView({
 }) {
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
         <div>
           <div className="text-xs text-slate-500 dark:text-slate-400">Epoch</div>
           <div className="text-sm font-mono font-semibold text-slate-900 dark:text-slate-100 mt-1 tabular-nums">
@@ -552,6 +552,12 @@ function CheckpointDetailView({
           <div className="text-xs text-slate-500 dark:text-slate-400">Total Network Txs</div>
           <div className="text-sm font-mono font-semibold text-slate-900 dark:text-slate-100 mt-1 tabular-nums">
             {cp.networkTotalTransactions.toLocaleString()}
+          </div>
+        </div>
+        <div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">BFT Quorum</div>
+          <div className="text-sm font-mono font-semibold text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums">
+            {cp.quorumVotesBps ? `${(cp.quorumVotesBps / 100).toFixed(2)}%` : '100.00%'}
           </div>
         </div>
         <div>

@@ -11,6 +11,7 @@ import type {
 } from '../shared/nebulaTypes';
 import type { InspectorTarget } from './EntityInspector';
 import { formatNeb, shortTypeName, truncateHex } from '../utils/format';
+import { executeSignedPtb } from '../utils/webCryptoWallet';
 
 interface MoveStudioViewProps {
   network: NetworkId;
@@ -22,6 +23,7 @@ interface MoveStudioViewProps {
   onSelectPackageId: (pkgId: string | null) => void;
   onTxExecuted: (tx: NebulaTransaction) => void;
   onInspect: (target: InspectorTarget) => void;
+  onOpenWalletTab?: () => void;
 }
 
 export function MoveStudioView({
@@ -34,6 +36,7 @@ export function MoveStudioView({
   onSelectPackageId,
   onTxExecuted,
   onInspect,
+  onOpenWalletTab,
 }: MoveStudioViewProps) {
   const [sourceCode, setSourceCode] = useState<string>('');
   const [activeTemplateId, setActiveTemplateId] = useState<string>('');
@@ -111,16 +114,12 @@ export function MoveStudioView({
     setPublishing(true);
     setPublishError(null);
     try {
-      const res = await fetch(`/api/${network}/ptb`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sender: activeWallet.address,
-          commands: [{ kind: 'Publish', sourceCode }],
-        }),
+      const { ok, data } = await executeSignedPtb({
+        network,
+        sender: activeWallet.address,
+        commands: [{ kind: 'Publish', sourceCode }],
       });
-      const data = await res.json();
-      if (!res.ok) {
+      if (!ok) {
         throw new Error(data.error || 'Publish failed');
       }
       const tx = data as NebulaTransaction;
@@ -154,24 +153,20 @@ export function MoveStudioView({
         return raw;
       });
 
-      const res = await fetch(`/api/${network}/ptb`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sender: activeWallet.address,
-          commands: [
-            {
-              kind: 'MoveCall',
-              packageId: activePackage.packageId,
-              module: activeModule.name,
-              function: activeFn.name,
-              typeArgs: [],
-              args,
-            },
-          ],
-        }),
+      const { ok, data } = await executeSignedPtb({
+        network,
+        sender: activeWallet.address,
+        commands: [
+          {
+            kind: 'MoveCall',
+            packageId: activePackage.packageId,
+            module: activeModule.name,
+            function: activeFn.name,
+            typeArgs: [],
+            args,
+          },
+        ],
       });
-      const data = await res.json();
       if (data && data.digest) {
         const tx = data as NebulaTransaction;
         setLastTx(tx);
@@ -179,7 +174,7 @@ export function MoveStudioView({
         if (tx.status === 'failure') {
           setCallError(tx.error || 'Move VM aborted execution');
         }
-      } else if (!res.ok) {
+      } else if (!ok) {
         throw new Error(data.error || 'Move call failed');
       }
     } catch (err) {
@@ -304,6 +299,20 @@ export function MoveStudioView({
 
         {/* Compiler Output & Publish Feedback */}
         <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+          {!activeWallet && (
+            <div className="p-2.5 rounded-lg border border-amber-200 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2">
+              <span>Connect or create a wallet to sign &amp; publish contracts.</span>
+              {onOpenWalletTab && (
+                <button
+                  type="button"
+                  onClick={onOpenWalletTab}
+                  className="font-semibold text-sky-700 dark:text-sky-300 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Open Wallet
+                </button>
+              )}
+            </div>
+          )}
           {publishError && (
             <div className="p-2.5 rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 font-mono">
               {publishError}

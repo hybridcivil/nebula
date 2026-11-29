@@ -86,7 +86,7 @@ export const MOVE_TEMPLATES: MoveTemplate[] = [
     id: 'managed-token',
     name: 'Managed Coin (NEB-20)',
     category: 'Tokens & Assets',
-    description: 'Fungible token standard with TreasuryCap authority for controlled minting and supply tracking.',
+    description: 'Fungible token standard with TreasuryCap enforcing max_supply, current_supply, mint, and burn accounting.',
     sourceCode: `module nebula_token::managed {
     use nebula::object::{Self, UID};
     use nebula::transfer;
@@ -95,12 +95,15 @@ export const MOVE_TEMPLATES: MoveTemplate[] = [
     use std::string::{Self, String};
 
     const EExceedsCap: u64 = 101;
+    const EInsufficientBalance: u64 = 102;
 
     struct TreasuryCap has key, store {
         id: UID,
         symbol: String,
-        total_supply: u64,
-        max_supply: u64
+        max_supply: u64,
+        current_supply: u64,
+        total_minted: u64,
+        total_burned: u64
     }
 
     struct TokenBalance has key, store {
@@ -115,6 +118,12 @@ export const MOVE_TEMPLATES: MoveTemplate[] = [
         recipient: address
     }
 
+    struct Burned has copy, drop {
+        symbol: String,
+        amount: u64,
+        sender: address
+    }
+
     public entry fun create_currency(
         symbol: String,
         max_supply: u64,
@@ -123,8 +132,10 @@ export const MOVE_TEMPLATES: MoveTemplate[] = [
         let cap = TreasuryCap {
             id: object::new(ctx),
             symbol: symbol,
-            total_supply: 0,
-            max_supply: max_supply
+            max_supply: max_supply,
+            current_supply: 0,
+            total_minted: 0,
+            total_burned: 0
         };
         transfer::public_transfer(cap, tx_context::sender(ctx));
     }
@@ -135,8 +146,10 @@ export const MOVE_TEMPLATES: MoveTemplate[] = [
         recipient: address,
         ctx: &mut TxContext
     ) {
-        assert!(cap.total_supply + amount <= cap.max_supply, EExceedsCap);
-        cap.total_supply = cap.total_supply + amount;
+        assert!(amount > 0, EExceedsCap);
+        assert!(cap.current_supply + amount <= cap.max_supply, EExceedsCap);
+        cap.current_supply = cap.current_supply + amount;
+        cap.total_minted = cap.total_minted + amount;
         let coin = TokenBalance {
             id: object::new(ctx),
             symbol: cap.symbol,
@@ -149,13 +162,32 @@ export const MOVE_TEMPLATES: MoveTemplate[] = [
         });
         transfer::public_transfer(coin, recipient);
     }
+
+    public entry fun burn(
+        cap: &mut TreasuryCap,
+        coin: &mut TokenBalance,
+        amount: u64,
+        ctx: &mut TxContext
+    ) {
+        assert!(amount > 0, EInsufficientBalance);
+        assert!(coin.amount >= amount, EInsufficientBalance);
+        assert!(cap.current_supply >= amount, EInsufficientBalance);
+        coin.amount = coin.amount - amount;
+        cap.current_supply = cap.current_supply - amount;
+        cap.total_burned = cap.total_burned + amount;
+        event::emit(Burned {
+            symbol: cap.symbol,
+            amount: amount,
+            sender: tx_context::sender(ctx)
+        });
+    }
 }`,
   },
   {
     id: 'amm-pool',
     name: 'Constant Product AMM',
     category: 'DeFi & Liquidity',
-    description: 'Shared-object decentralized exchange pool implementing x * y = k swaps via Mysticeti consensus.',
+    description: 'Shared-object decentralized exchange pool implementing x * y = k swaps via Nebula DAG consensus.',
     sourceCode: `module nebula_dex::amm_pool {
     use nebula::object::{Self, UID};
     use nebula::transfer;
